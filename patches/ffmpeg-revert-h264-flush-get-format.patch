@@ -1,0 +1,30 @@
+Revert FFmpeg d3953237d1 "avcodec/h264_slice: don't force ff_get_format
+unconditionally after flush" (first released in 8.1).
+
+After avcodec_flush_buffers() the H.264 decoder now keeps the hwaccel when
+the pixel format did not change. For VideoToolbox this means the
+VTDecompressionSession survives the flush, and with it VideoToolbox's own
+reference picture buffer: the hwaccel has no flush callback. Seeking to an
+IDR frame clears it anyway, but seeking to an open-GOP I frame (non-IDR,
+with a recovery point SEI, flagged as a keyframe by the container) does not.
+The frames after the seek are then predicted from pictures decoded before
+it: blocky corruption and ghosts of the previous scene until the next I
+frame. Whether it shows depends on which frame was decoded last before the
+seek, so it looks random. Software decoding is not affected.
+
+Forcing ff_get_format() after a flush again recreates the hwaccel, and so
+the VideoToolbox session, on every seek, as FFmpeg 8.0 and older did. The
+cost is the one the upstream commit avoided (about 20 ms per seek with
+VideoToolbox).
+
+--- a/libavcodec/h264_slice.c
++++ b/libavcodec/h264_slice.c
+@@ -1152,7 +1152,7 @@
+         if (flush_changes)
+             ff_h264_flush_change(h);
+
+-        if ((ret = get_pixel_format(h, must_reinit || needs_reinit)) < 0)
++        if ((ret = get_pixel_format(h, 1)) < 0)
+             return ret;
+         h->avctx->pix_fmt = ret;
+
