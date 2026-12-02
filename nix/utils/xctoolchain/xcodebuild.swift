@@ -143,7 +143,11 @@ func getPlatformAndVariant(usingVtoolFor binaryPath: String, architectures: [Str
       || (output.contains("LC_VERSION_MIN_IPHONEOS") && architecture == "x86_64")
     {
       return ("ios", "simulator")
-    } else if output.contains("LC_VERSION_MIN_IPHONEOS") && architecture == "arm64" {
+    } else if (output.contains("LC_VERSION_MIN_IPHONEOS") && architecture == "arm64")
+      || output.contains("platform IOS\n")
+    {
+      // Vidzer: deployment targets of iOS 12 and later get LC_BUILD_VERSION
+      // ("platform IOS") instead of LC_VERSION_MIN_IPHONEOS.
       return ("ios", nil)
     } else if output.contains("LC_VERSION_MIN_MACOSX") || output.contains("MACOS") {
       return ("macos", nil)

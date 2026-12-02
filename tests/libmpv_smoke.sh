@@ -5,7 +5,10 @@
 # extracting the archive. Fails when:
 # - any framework still has undefined symbols resolved at runtime
 #   ("dynamically looked up"), e.g. cocoa_* when Swift is disabled;
-# - libmpv_smoke.c fails or hangs (mpv_terminate_destroy never returning);
+# - any slice loads a library that is neither a system one nor in the archive
+#   (check_framework_deps.sh; the programs below only run the host arch);
+# - libmpv_smoke.c fails or hangs (mpv_terminate_destroy never returning),
+#   for either architecture (x86_64 runs under Rosetta);
 # - libmpv_osd_check.c finds OSD / subtitle text missing or stale with
 #   gpu-next (Apple OpenGL PBO uploads, see the libplacebo patch).
 set -eu
@@ -32,15 +35,27 @@ for framework in "$DIR"/*.xcframework; do
   done
 done
 [ "$status" = 0 ] && echo "ok no dynamically looked up symbols"
+sh "$(dirname "$0")/check_framework_deps.sh" "$DIR" || status=1
 
 flags=""
 for framework in "$DIR"/*.xcframework; do
   flags="$flags -F$framework/$SLICE -Wl,-rpath,$framework/$SLICE"
 done
-for test in libmpv_smoke libmpv_osd_check; do
-  # shellcheck disable=SC2086
-  clang -Wno-deprecated-declarations $flags -framework Mpv -framework OpenGL \
-    -o "$OUT/$test" "$(dirname "$0")/$test.c"
-  perl -e 'alarm 60; exec @ARGV' "$OUT/$test" || status=1
+# Both slices, the x86_64 one under Rosetta: the static checks above miss
+# anything that only fails when dyld or mpv actually runs (v0.7.3-vidzer.1/.2
+# crashed on Intel Macs while the arm64 runs here were fine).
+for arch in arm64 x86_64; do
+  if ! arch "-$arch" /usr/bin/true 2>/dev/null; then
+    echo "FAIL cannot run $arch here (install Rosetta: softwareupdate --install-rosetta)"
+    status=1
+    continue
+  fi
+  for test in libmpv_smoke libmpv_osd_check; do
+    echo "--- $test ($arch)"
+    # shellcheck disable=SC2086
+    clang -arch "$arch" -Wno-deprecated-declarations $flags -framework Mpv -framework OpenGL \
+      -o "$OUT/$test-$arch" "$(dirname "$0")/$test.c"
+    perl -e 'alarm 60; exec @ARGV' arch "-$arch" "$OUT/$test-$arch" || status=1
+  done
 done
 exit "$status"
