@@ -1,13 +1,19 @@
 diff --git a/libavcodec/videotoolbox.c b/libavcodec/videotoolbox.c
 --- a/libavcodec/videotoolbox.c
 +++ b/libavcodec/videotoolbox.c
-@@ -1225,7 +1225,12 @@
+@@ -1225,7 +1225,18 @@
  #endif
  #if HAVE_KCVPIXELFORMATTYPE_420YPCBCR10BIPLANARVIDEORANGE
      if (depth > 8) {
 +#if TARGET_OS_IPHONE
 +        // @tmm1: iOS doesn't support 10 bit textures in GLES.
-+        return AV_PIX_FMT_BGRA;
++        // Vidzer: NV12 rather than the BGRA this used to return. With BGRA,
++        // VideoToolbox does the Y'CbCr to RGB conversion itself, so Dolby
++        // Vision Profile 5 (IPT in the planes) comes out purple and cannot be
++        // reshaped by libplacebo afterwards. NV12 keeps the planes as they are
++        // (only the bit depth drops) and matches software decoding more
++        // closely for HDR10 too.
++        return AV_PIX_FMT_NV12;
 +#else
          return AV_PIX_FMT_P010;
 +#endif

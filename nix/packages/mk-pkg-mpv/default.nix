@@ -50,6 +50,8 @@ let
     patch -p1 <${../../../patches/mpv-fix-missing-objc.patch}
     patch -p1 <${../../../patches/mpv-audiounit-shared-session.patch}
     patch -p1 <${../../../patches/mpv-fix-cocoa-without-swift.patch}
+    patch -p1 <${../../../patches/mpv-link-ios-frameworks.patch}
+    patch -p1 <${../../../patches/mpv-ios-gl-regular-texture-formats.patch}
     if [ "${variant}" == "${variants.audio}" ]; then
       patch -p1 <${../../../patches/mpv-remove-libass.patch}
     fi
@@ -258,7 +260,9 @@ pkgs.stdenvNoCC.mkDerivation {
       if [ "${variant}" == "${variants.video}" ]; then
         OPTIONS+=("''${MACOS_VIDEO_OPTIONS[@]}")
       fi
-    elif [ "${os}" == "${oses.ios}" ]; then
+    elif [ "${os}" == "${oses.ios}" ] || [ "${os}" == "${oses.iossimulator}" ]; then
+      # Vidzer: the simulator gets the same audio output and hwdec interop as the device;
+      # upstream left both disabled there, so the simulator played silently in software.
       OPTIONS+=("''${IOS_OPTIONS[@]}")
       if [ "${variant}" == "${variants.video}" ]; then
         OPTIONS+=("''${IOS_VIDEO_OPTIONS[@]}")

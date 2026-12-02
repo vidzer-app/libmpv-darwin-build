@@ -1,0 +1,19 @@
+--- a/meson.build
++++ b/meson.build
+@@ -851,7 +851,7 @@
+ 
+ audiounit_opt = get_option('audiounit').require(darwin)
+ audiounit = {
+-    'deps': dependency('appleframeworks', modules: ['Foundation', 'AudioToolbox'],
++    'deps': dependency('appleframeworks', modules: ['Foundation', 'AudioToolbox', 'AVFoundation'],
+                        required: audiounit_opt),
+     'symbol': cc.has_header_symbol('AudioToolbox/AudioToolbox.h', 'kAudioUnitSubType_RemoteIO',
+                                    required: audiounit_opt),
+@@ -1483,6 +1483,7 @@
+     get_option('ios-gl').require(darwin))
+ features += {'ios-gl': ios_gl}
+ if features['ios-gl']
++    dependencies += dependency('appleframeworks', modules: ['CoreVideo', 'OpenGLES'])
+     sources += files('video/out/hwdec/hwdec_ios_gl.m')
+ endif
+ 

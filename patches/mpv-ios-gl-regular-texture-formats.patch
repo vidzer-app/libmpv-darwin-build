@@ -1,0 +1,154 @@
+--- a/video/out/hwdec/hwdec_ios_gl.m
++++ b/video/out/hwdec/hwdec_ios_gl.m
+@@ -50,10 +50,16 @@
+ }
+ 
+ // In GLES3 mode, CVOpenGLESTextureCacheCreateTextureFromImage()
+-// will return error -6683 unless invoked with GL_LUMINANCE and
++// used to return error -6683 unless invoked with GL_LUMINANCE and
+ // GL_LUMINANCE_ALPHA (http://stackoverflow.com/q/36213994/332798)
+-// If a format trues to use GL_RED/GL_RG instead, try to find a format
++// If a format tries to use GL_RED/GL_RG instead, try to find a format
+ // that uses GL_LUMINANCE[_ALPHA] instead.
++//
++// The regular GL_RED/GL_RG formats are tried first, though: current iOS
++// accepts them, and libplacebo (gpu-next) has no LUMINANCE formats at all, so
++// with the LUMINANCE variants every hardware decoded frame failed to render
++// ("Failed mapping iformat 6409"). vo_gpu's chroma scaler also samples them
++// without the LUMINANCE_ALPHA swizzle, giving wrong colours.
+ static const struct ra_format *find_la_variant(struct ra *ra,
+                                                const struct ra_format *fmt)
+ {
+@@ -88,12 +94,15 @@
+ {
+     struct priv *p = mapper->priv;
+ 
++    p->use_la = -1;
+     for (int n = 0; n < p->desc.num_planes; n++) {
+-        p->desc.planes[n] = find_la_variant(mapper->ra, p->desc.planes[n]);
+         if (!p->desc.planes[n] || p->desc.planes[n]->ctype != RA_CTYPE_UNORM) {
+             MP_ERR(mapper, "Format unsupported.\n");
+             return -1;
+         }
++        p->la_planes[n] = find_la_variant(mapper->ra, p->desc.planes[n]);
++        if (p->la_planes[n] && p->la_planes[n]->ctype != RA_CTYPE_UNORM)
++            p->la_planes[n] = NULL;
+     }
+ 
+     CVReturn err = CVOpenGLESTextureCacheCreate(
+@@ -111,7 +120,7 @@
+     return 0;
+ }
+ 
+-static void mapper_unmap(struct ra_hwdec_mapper *mapper)
++static void release_planes(struct ra_hwdec_mapper *mapper)
+ {
+     struct priv *p = mapper->priv;
+ 
+@@ -122,25 +131,28 @@
+             p->gl_planes[i] = NULL;
+         }
+     }
++}
+ 
++static void mapper_unmap(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++
++    release_planes(mapper);
+     CVOpenGLESTextureCacheFlush(p->gl_texture_cache, 0);
+ }
+ 
+-static int mapper_map(struct ra_hwdec_mapper *mapper)
++static int map_planes(struct ra_hwdec_mapper *mapper, bool use_la, int msgl)
+ {
+     struct priv *p = mapper->priv;
+     GL *gl = ra_gl_get(mapper->ra);
+ 
+-    CVPixelBufferRelease(p->pbuf);
+-    p->pbuf = (CVPixelBufferRef)mapper->src->planes[3];
+-    CVPixelBufferRetain(p->pbuf);
+-
+-    const bool planar = CVPixelBufferIsPlanar(p->pbuf);
+-    const int planes  = CVPixelBufferGetPlaneCount(p->pbuf);
+-    mp_assert((planar && planes == p->desc.num_planes) || p->desc.num_planes == 1);
+-
+     for (int i = 0; i < p->desc.num_planes; i++) {
+-        const struct ra_format *fmt = p->desc.planes[i];
++        const struct ra_format *fmt = use_la ? p->la_planes[i] : p->desc.planes[i];
++        if (!fmt) {
++            MP_MSG(mapper, msgl, "no LUMINANCE format for plane %d\n", i);
++            release_planes(mapper);
++            return -1;
++        }
+ 
+         GLint internal_format;
+         GLenum format;
+@@ -162,7 +174,9 @@
+             &p->gl_planes[i]);
+ 
+         if (err != noErr) {
+-            MP_ERR(mapper, "error creating texture for plane %d: %d\n", i, err);
++            MP_MSG(mapper, msgl, "error creating texture for plane %d (%s): %d\n",
++                   i, fmt->name, err);
++            release_planes(mapper);
+             return -1;
+         }
+ 
+@@ -188,10 +202,41 @@
+             &params,
+             CVOpenGLESTextureGetName(p->gl_planes[i])
+         );
+-        if (!mapper->tex[i])
++        if (!mapper->tex[i]) {
++            release_planes(mapper);
+             return -1;
++        }
+     }
+ 
++    return 0;
++}
++
++static int mapper_map(struct ra_hwdec_mapper *mapper)
++{
++    struct priv *p = mapper->priv;
++
++    CVPixelBufferRelease(p->pbuf);
++    p->pbuf = (CVPixelBufferRef)mapper->src->planes[3];
++    CVPixelBufferRetain(p->pbuf);
++
++    const bool planar = CVPixelBufferIsPlanar(p->pbuf);
++    const int planes  = CVPixelBufferGetPlaneCount(p->pbuf);
++    mp_assert((planar && planes == p->desc.num_planes) || p->desc.num_planes == 1);
++
++    if (p->use_la != 1) {
++        // Only the first frame may fall back; later failures are real errors.
++        bool probing = p->use_la < 0;
++        if (map_planes(mapper, false, probing ? MSGL_V : MSGL_ERR) == 0) {
++            p->use_la = 0;
++            return 0;
++        }
++        if (!probing)
++            return -1;
++        MP_VERBOSE(mapper, "falling back to LUMINANCE texture formats\n");
++    }
++    if (map_planes(mapper, true, MSGL_ERR) < 0)
++        return -1;
++    p->use_la = 1;
+     return 0;
+ }
+ 
+--- a/video/out/hwdec/hwdec_vt.h
++++ b/video/out/hwdec/hwdec_vt.h
+@@ -47,6 +47,11 @@
+ #elif HAVE_IOS_GL
+     CVOpenGLESTextureCacheRef gl_texture_cache;
+     CVOpenGLESTextureRef gl_planes[MP_MAX_PLANES];
++    // LUMINANCE[_ALPHA] variants of desc.planes, used only if the texture
++    // cache refuses the regular RED/RG formats (see hwdec_ios_gl.m).
++    const struct ra_format *la_planes[MP_MAX_PLANES];
++    // -1: not decided yet, 0: regular formats work, 1: LUMINANCE fallback.
++    int use_la;
+ #endif
+ 
+ #if HAVE_VIDEOTOOLBOX_PL

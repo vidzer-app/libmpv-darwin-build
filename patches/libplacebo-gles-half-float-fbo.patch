@@ -1,0 +1,21 @@
+--- a/src/opengl/formats.c
++++ b/src/opengl/formats.c
+@@ -530,7 +530,17 @@
+             DO_FORMATS(formats_float16_fbo);
+         } else {
+             DO_FORMATS(formats_float32_gles);
+-            DO_FORMATS(formats_float16_fallback);
++            // GL_EXT_color_buffer_half_float makes the 16-bit float formats
++            // renderable on its own (Apple's GLES 3.0 on iOS has it, but not
++            // GL_EXT_color_buffer_float). Without it every FBO was 8-bit, and
++            // integer planes (10-bit video without GL_EXT_texture_norm16)
++            // were merged into an 8-bit texture before being scaled up to
++            // their bit depth, which wrecked the chroma of 10-bit video.
++            if (pl_opengl_has_ext(p->gl, "GL_EXT_color_buffer_half_float")) {
++                DO_FORMATS(formats_float16_fbo);
++            } else {
++                DO_FORMATS(formats_float16_fallback);
++            }
+         }
+         goto done;
+     }
