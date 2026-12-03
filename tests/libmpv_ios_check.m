@@ -7,6 +7,9 @@
 // - OSD text is drawn, and a short line drawn after a long one matches a fresh
 //   render (Apple's GL drops PBO uploads with GL_UNPACK_ROW_LENGTH, see
 //   patches/libplacebo-fix-apple-gl-pbo-row-length.patch);
+// - a BGRA overlay, the format of image subtitles, is drawn in the right
+//   colours (no bgra8 texture format on iOS GLES: the first one used to crash,
+//   see patches/mpv-gpu-next-bgra-overlay-fallback.patch);
 // - an H.264 clip encoded here with VideoToolbox plays through the ios-gl
 //   hwdec interop (hwdec-current=videotoolbox) and through software decoding,
 //   with the right colours on both halves of the frame
@@ -26,6 +29,7 @@
 #import <OpenGLES/ES3/gl.h>
 #import <VideoToolbox/VideoToolbox.h>
 #include <dlfcn.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
@@ -331,6 +335,62 @@ static void check_osd(const char *renderer) {
   free(alone);
 }
 
+// An overlay in BGRA, the format of image subtitles (PGS, VobSub) and of
+// overlay-add: left half red, right half blue. On iOS gpu-next has no bgra8
+// texture format, and the first such overlay crashed in pl_tex_recreate()
+// (patches/mpv-gpu-next-bgra-overlay-fallback.patch uploads it as rgba8 with
+// red and blue swapped). The overlay straddles the middle row, so the row
+// order of the readback doesn't matter.
+#define OW 64
+#define OH 64
+static unsigned char overlay_bgra[OW * OH * 4];
+
+static unsigned char *render_bgra_overlay(const char *renderer) {
+  for (int y = 0; y < OH; y++) {
+    for (int x = 0; x < OW; x++) {
+      unsigned char *px = overlay_bgra + (y * OW + x) * 4;
+      int red = x < OW / 2;
+      px[0] = red ? 0 : 255;  // B
+      px[1] = 0;              // G
+      px[2] = red ? 255 : 0;  // R
+      px[3] = 255;            // A
+    }
+  }
+  const char *options[] = {"idle", "yes", NULL};
+  player p;
+  unsigned char *pixels = NULL;
+  if (open_player(&p, renderer, options)) {
+    mpv_set_property_string(p.mpv, "force-window", "yes");
+    char addr[32], x[16], y[16];
+    snprintf(addr, sizeof(addr), "&%llu", (unsigned long long)(uintptr_t)overlay_bgra);
+    snprintf(x, sizeof(x), "%d", W / 2 - OW / 2);
+    snprintf(y, sizeof(y), "%d", H / 2 - OH / 2);
+    const char *cmd[] = {"overlay-add", "0", x, y, addr, "0", "bgra", "64", "64", "256", NULL};
+    mpv_command(p.mpv, cmd);
+    for (int k = 0; k < 10; k++) {
+      mpv_wait_event(p.mpv, 0.02);
+      render_frame(&p);
+    }
+    pixels = read_frame(&p);
+  }
+  close_player(&p);
+  return pixels;
+}
+
+static void check_bgra_overlay(const char *renderer) {
+  unsigned char *pixels = render_bgra_overlay(renderer);
+  if (!pixels) {
+    report(NO, [NSString stringWithFormat:@"%s: could not render a BGRA overlay", renderer]);
+    return;
+  }
+  const unsigned char *l = pixels + ((H / 2) * W + W / 2 - OW / 4) * 4;
+  const unsigned char *r = pixels + ((H / 2) * W + W / 2 + OW / 4) * 4;
+  int ok = l[0] > 200 && l[1] < 60 && l[2] < 60 && r[2] > 200 && r[0] < 60 && r[1] < 60;
+  report(ok, [NSString stringWithFormat:@"%s: BGRA overlay colours left=(%d,%d,%d) right=(%d,%d,%d)",
+                                       renderer, l[0], l[1], l[2], r[0], r[1], r[2]]);
+  free(pixels);
+}
+
 // Plays the clip paused on its first frame and returns the rendered frame,
 // or NULL when playback did not start.
 static unsigned char *play_first_frame(const char *renderer, NSURL *clip, const char *hwdec,
@@ -476,6 +536,7 @@ int main(void) {
     const char *renderers[] = {"gpu-next", "gpu"};
     for (int i = 0; i < 2; i++) {
       check_osd(renderers[i]);
+      check_bgra_overlay(renderers[i]);
       if (clip) {
         check_video(renderers[i], clip, "videotoolbox");
         check_video(renderers[i], clip, "no");

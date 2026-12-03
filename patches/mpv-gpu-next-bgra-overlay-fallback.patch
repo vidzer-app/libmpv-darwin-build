@@ -1,0 +1,91 @@
+--- a/video/out/gpu_next/video.c
++++ b/video/out/gpu_next/video.c
+@@ -127,6 +127,8 @@
+     pl_renderer rr;
+     pl_queue queue;
+     pl_fmt osd_fmt[SUBBITMAP_COUNT];
++    bool osd_bgra_as_rgba; // Vidzer patch: no bgra8, upload with R and B swapped
++    bool osd_fmt_warned;
+     pl_tex *sub_tex;
+     int num_sub_tex;
+ 
+@@ -336,6 +338,13 @@
+                                const struct sub_bitmaps *item)
+ {
+     pl_fmt tex_fmt = p->osd_fmt[item->format];
++    if (!tex_fmt) {
++        // pl_tex_recreate() would dereference the NULL format.
++        if (!p->osd_fmt_warned)
++            MP_ERR(p, "No texture format for OSD bitmaps of type %d!\n", item->format);
++        p->osd_fmt_warned = true;
++        return false;
++    }
+     if (!entry->tex)
+         MP_TARRAY_POP(p->sub_tex, p->num_sub_tex, &entry->tex);
+     // pl_tex_recreate() invalidates the texture even when it keeps it, so
+@@ -360,23 +369,47 @@
+     }
+     if (entry->change_id == item->change_id)
+         return true;
++    // Vidzer patch: BGRA bitmaps go into an rgba8 texture with R and B
++    // swapped on the CPU (see where osd_bgra_as_rgba is set).
++    struct mp_image *swapped = NULL;
++    if (item->format == SUBBITMAP_BGRA && p->osd_bgra_as_rgba) {
++        swapped = mp_image_alloc(IMGFMT_RGBA, item->packed_w, item->packed_h);
++        if (!swapped) {
++            entry->change_id = 0;
++            return false;
++        }
++        for (int y = 0; y < item->packed_h; y++) {
++            const uint8_t *s = item->packed->planes[0] + y * item->packed->stride[0];
++            uint8_t *d = swapped->planes[0] + y * swapped->stride[0];
++            for (int x = 0; x < item->packed_w; x++) {
++                d[4 * x + 0] = s[4 * x + 2];
++                d[4 * x + 1] = s[4 * x + 1];
++                d[4 * x + 2] = s[4 * x + 0];
++                d[4 * x + 3] = s[4 * x + 3];
++            }
++        }
++    }
++    struct mp_image *src = swapped ? swapped : item->packed;
+     struct pl_tex_transfer_params upload_params = {
+         .tex        = entry->tex,
+         .rc         = { .x1 = item->packed_w, .y1 = item->packed_h, },
+-        .row_pitch  = item->packed->stride[0],
+-        .ptr        = item->packed->planes[0],
++        .row_pitch  = src->stride[0],
++        .ptr        = src->planes[0],
+     };
+     // Keep the image alive until it's fully read.
+     if (p->gpu->limits.callbacks) {
+         upload_params.callback = talloc_free;
+-        upload_params.priv = mp_image_new_ref(item->packed);
++        upload_params.priv = swapped ? swapped : mp_image_new_ref(item->packed);
++        swapped = NULL; // owned by the callback now
+     }
+     if (!pl_tex_upload(p->gpu, &upload_params)) {
+         MP_ERR(p, "Failed uploading OSD texture!\n");
+         talloc_free(upload_params.priv);
++        talloc_free(swapped);
+         entry->change_id = 0;
+         return false;
+     }
++    talloc_free(swapped);
+     entry->change_id = item->change_id;
+     return true;
+ }
+@@ -2429,6 +2462,14 @@
+     p->queue = pl_queue_create(p->gpu);
+     p->osd_fmt[SUBBITMAP_LIBASS] = pl_find_named_fmt(p->gpu, "r8");
+     p->osd_fmt[SUBBITMAP_BGRA] = pl_find_named_fmt(p->gpu, "bgra8");
++    // Vidzer patch: libplacebo registers bgra8 on GLES only with
++    // GL_EXT_texture_format_BGRA8888; iOS has GL_APPLE_texture_format_BGRA8888
++    // instead, so there was no format for image subtitles (PGS, VobSub) and
++    // other BGRA overlays, and the first one crashed in pl_tex_recreate().
++    if (!p->osd_fmt[SUBBITMAP_BGRA]) {
++        p->osd_fmt[SUBBITMAP_BGRA] = pl_find_named_fmt(p->gpu, "rgba8");
++        p->osd_bgra_as_rgba = true;
++    }
+     p->osd_sync = 1;
+ 
+     p->pars = pl_options_alloc(p->pllog);
