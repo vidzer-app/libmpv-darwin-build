@@ -11,6 +11,8 @@
 #   for either architecture (x86_64 runs under Rosetta);
 # - libmpv_osd_check.c finds OSD / subtitle text missing or stale with
 #   gpu-next (Apple OpenGL PBO uploads, see the libplacebo patch).
+# - libmpv_dovi_sw_check.c finds the software render API not decoding Dolby
+#   Vision like gpu-next (only with DOVI_SAMPLE set, see that script).
 set -eu
 
 DIR="$1"
@@ -58,4 +60,5 @@ for arch in arm64 x86_64; do
     perl -e 'alarm 60; exec @ARGV' arch "-$arch" "$OUT/$test-$arch" || status=1
   done
 done
+sh "$(dirname "$0")/libmpv_dovi_sw_check.sh" "$DIR" || status=1
 exit "$status"

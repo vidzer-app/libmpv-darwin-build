@@ -52,6 +52,7 @@ let
     patch -p1 <${../../../patches/mpv-fix-cocoa-without-swift.patch}
     patch -p1 <${../../../patches/mpv-link-ios-frameworks.patch}
     patch -p1 <${../../../patches/mpv-ios-gl-regular-texture-formats.patch}
+    patch -p1 <${../../../patches/mpv-sw-render-dovi.patch}
     if [ "${variant}" == "${variants.audio}" ]; then
       patch -p1 <${../../../patches/mpv-remove-libass.patch}
     fi

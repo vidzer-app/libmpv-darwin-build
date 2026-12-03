@@ -1,0 +1,316 @@
+--- a/video/out/libmpv_sw.c
++++ b/video/out/libmpv_sw.c
+@@ -1,8 +1,49 @@
++#include <math.h>
++#include <string.h>
++
++#include <libavutil/pixfmt.h>
++
+ #include "mpv/render_gl.h"
++#include "common/msg.h"
+ #include "libmpv.h"
+ #include "sub/osd.h"
++#include "video/fmt-conversion.h"
++#include "video/img_format.h"
++#include "video/mp_image.h"
+ #include "video/sws_utils.h"
+ 
++// Dolby Vision in the software renderer (Vidzer patch).
++//
++// libswscale knows nothing about Dolby Vision: the IPT-PQ-c2 base layer of
++// profile 5 was converted as if it were Y'CbCr and came out purple and green.
++// For frames carrying Dolby Vision metadata, the planes are scaled to the
++// output size without any color conversion, then decoded per pixel the way
++// libplacebo's shaders do it (pl_shader_dovi_reshape, then the
++// PL_COLOR_SYSTEM_DOLBYVISION branch of pl_shader_decode_color): reshape,
++// nonlinear matrix, PQ EOTF, rgb_to_lms, LMS -> BT.2020. The result is written
++// as PQ-encoded BT.2020 RGB, which is what this renderer already outputs for
++// HDR10 (it never tone maps); the API user tags or converts it.
++//
++// Per pixel, a 3D LUT gives the PQ-encoded LMS (reshaping and the nonlinear
++// matrix are polynomials, smooth enough for trilinear interpolation), and 1D
++// tables do the PQ curves. Interpolating the final PQ RGB directly in one 3D
++// LUT is cheaper but visibly wrong in the shadows, where PQ is very steep. The
++// LUT is rebuilt only when the metadata changes.
++#define DOVI_LUT_SIZE 33
++#define DOVI_CURVE_SIZE 4096
++
++struct dovi_state {
++    struct mp_sws_context *sws;  // source -> yuv444p16, scaling only
++    struct mp_image *planes;     // scaled source planes, output size
++    struct pl_dovi_metadata meta; // what the LUT was built from
++    bool lut_ok;
++    bool active;                 // for logging the switch only
++    float *lut;                  // [I][P][T][3]: PQ-encoded LMS
++    float lms_to_rgb[3][3];      // LMS -> BT.2020 times rgb_to_lms
++    float eotf[DOVI_CURVE_SIZE + 1];   // PQ code -> linear (1.0 = 10000 nits)
++    uint8_t oetf[DOVI_CURVE_SIZE + 1]; // indexed by linear^(1/4)
++};
++
+ struct priv {
+     struct libmpv_gpu_context *context;
+ 
+@@ -13,8 +54,252 @@
+     struct mp_rect src_rc, dst_rc;
+     struct mp_osd_res osd_rc;
+     bool anything_changed;
++
++    struct dovi_state *dovi;
+ };
+ 
++#define PQ_M1 (2610.0f / 16384.0f)
++#define PQ_M2 (2523.0f / 4096.0f * 128.0f)
++#define PQ_C1 (3424.0f / 4096.0f)
++#define PQ_C2 (2413.0f / 4096.0f * 32.0f)
++#define PQ_C3 (2392.0f / 4096.0f * 32.0f)
++
++static float dovi_clamp(float v, float lo, float hi)
++{
++    return v < lo ? lo : v > hi ? hi : v;
++}
++
++static float pq_eotf(float signal)
++{
++    float p = powf(dovi_clamp(signal, 0.0f, 1.0f), 1.0f / PQ_M2);
++    float num = fmaxf(p - PQ_C1, 0.0f);
++    return powf(num / (PQ_C2 - PQ_C3 * p), 1.0f / PQ_M1);
++}
++
++static float pq_oetf(float linear)
++{
++    float p = powf(dovi_clamp(linear, 0.0f, 1.0f), PQ_M1);
++    return powf((PQ_C1 + PQ_C2 * p) / (1.0f + PQ_C3 * p), PQ_M2);
++}
++
++// LMS (the BT.2020 based HPE LMS) to BT.2020 RGB, hard-coded in libplacebo.
++static const float dovi_lms2rgb[3][3] = {
++    { 3.06441879f, -2.16597676f,  0.10155818f},
++    {-0.65612108f,  1.78554118f, -0.12943749f},
++    { 0.01736321f, -0.04725154f,  1.03004253f},
++};
++
++// One component; sig holds all three (MMR reads the others), already clamped.
++static float dovi_reshape_comp(const struct pl_reshape_data *comp,
++                               const float sig[3], int c)
++{
++    float s = sig[c];
++    int piece = 0;
++    for (int i = 1; i < comp->num_pivots - 1; i++) {
++        if (s >= comp->pivots[i])
++            piece = i;
++    }
++    if (comp->method[piece] == 0) {
++        const float *k = comp->poly_coeffs[piece];
++        return (k[2] * s + k[1]) * s + k[0];
++    }
++    float x = sig[0], y = sig[1], z = sig[2];
++    const float lin[3] = {x, y, z};
++    const float cross[4] = {x * y, x * z, y * z, x * y * z};
++    float pw[3] = {1.0f, 1.0f, 1.0f};
++    float cpw[4] = {1.0f, 1.0f, 1.0f, 1.0f};
++    float res = comp->mmr_constant[piece];
++    for (int order = 0; order < comp->mmr_order[piece] && order < 3; order++) {
++        const float *w = comp->mmr_coeffs[piece][order];
++        for (int i = 0; i < 3; i++) {
++            pw[i] *= lin[i];
++            res += w[i] * pw[i];
++        }
++        for (int i = 0; i < 4; i++) {
++            cpw[i] *= cross[i];
++            res += w[3 + i] * cpw[i];
++        }
++    }
++    return res;
++}
++
++// Base layer signal (0-1) to PQ-encoded LMS.
++static void dovi_decode_lms(const struct pl_dovi_metadata *m, const float s[3],
++                            float lms[3])
++{
++    // Every component is clamped to its own pivot range first, also where
++    // MMR reads it for another component (as pl_shader_dovi_reshape does).
++    float clamped[3], reshaped[3], shifted[3];
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *comp = &m->comp[c];
++        float lo = 0.0f, hi = 1.0f;
++        if (comp->num_pivots) {
++            lo = comp->pivots[0];
++            hi = comp->pivots[comp->num_pivots - 1];
++        }
++        clamped[c] = dovi_clamp(s[c], lo, hi);
++    }
++    for (int c = 0; c < 3; c++) {
++        const struct pl_reshape_data *comp = &m->comp[c];
++        float v = comp->num_pivots ? dovi_reshape_comp(comp, clamped, c) : s[c];
++        reshaped[c] = dovi_clamp(v, 0.0f, 1.0f);
++        shifted[c] = reshaped[c] - m->nonlinear_offset[c];
++    }
++    for (int i = 0; i < 3; i++) {
++        lms[i] = m->nonlinear.m[i][0] * shifted[0] +
++                 m->nonlinear.m[i][1] * shifted[1] +
++                 m->nonlinear.m[i][2] * shifted[2];
++    }
++}
++
++static struct dovi_state *dovi_create(void *ta_parent, struct render_backend *ctx)
++{
++    struct dovi_state *d = talloc_zero(ta_parent, struct dovi_state);
++    d->sws = mp_sws_alloc(d);
++    d->sws->log = ctx->log;
++    mp_sws_enable_cmdline_opts(d->sws, ctx->global);
++    d->lut = talloc_array(d, float, DOVI_LUT_SIZE * DOVI_LUT_SIZE * DOVI_LUT_SIZE * 3);
++    for (int i = 0; i <= DOVI_CURVE_SIZE; i++) {
++        float x = i / (float)DOVI_CURVE_SIZE;
++        d->eotf[i] = pq_eotf(x);
++        float lin = x * x * x * x;
++        d->oetf[i] = (uint8_t)lrintf(pq_oetf(lin) * 255.0f);
++    }
++    return d;
++}
++
++static void dovi_build_lut(struct dovi_state *d, const struct pl_dovi_metadata *m)
++{
++    const int n = DOVI_LUT_SIZE;
++    float *out = d->lut;
++    for (int a = 0; a < n; a++) {
++        for (int b = 0; b < n; b++) {
++            for (int c = 0; c < n; c++) {
++                const float s[3] = {a / (float)(n - 1), b / (float)(n - 1),
++                                    c / (float)(n - 1)};
++                dovi_decode_lms(m, s, out);
++                out += 3;
++            }
++        }
++    }
++    for (int i = 0; i < 3; i++) {
++        for (int j = 0; j < 3; j++) {
++            float v = 0.0f;
++            for (int k = 0; k < 3; k++)
++                v += dovi_lms2rgb[i][k] * m->linear.m[k][j];
++            d->lms_to_rgb[i][j] = v;
++        }
++    }
++    d->meta = *m;
++    d->lut_ok = true;
++}
++
++// Byte offsets of R, G, B in a packed 8-bit RGB pixel; the rest is set to 255.
++struct dovi_out_layout {
++    int bytes;
++    int rgb[3];
++};
++
++static bool dovi_out_layout(int imgfmt, struct dovi_out_layout *out)
++{
++    struct mp_regular_imgfmt reg;
++    if (!mp_get_regular_imgfmt(&reg, imgfmt) || reg.num_planes != 1 ||
++        reg.component_type != MP_COMPONENT_TYPE_UINT ||
++        reg.component_size != 1 || reg.component_pad != 0)
++        return false;
++    const struct mp_regular_imgfmt_plane *pl = &reg.planes[0];
++    *out = (struct dovi_out_layout){.bytes = pl->num_components,
++                                    .rgb = {-1, -1, -1}};
++    for (int i = 0; i < pl->num_components; i++) {
++        int c = pl->components[i];
++        if (c >= 1 && c <= 3)
++            out->rgb[c - 1] = i;
++    }
++    return out->rgb[0] >= 0 && out->rgb[1] >= 0 && out->rgb[2] >= 0;
++}
++
++// Renders a Dolby Vision frame into dst (already cropped to the output
++// rectangle). Returns false if this path can't be used; the caller then falls
++// back to the plain libswscale conversion.
++static bool dovi_render(struct render_backend *ctx, struct mp_image *dst,
++                        struct mp_image *src)
++{
++    struct priv *p = ctx->priv;
++    const struct pl_dovi_metadata *meta = src->params.repr.dovi;
++    if (src->params.repr.sys != PL_COLOR_SYSTEM_DOLBYVISION || !meta)
++        return false;
++
++    struct dovi_out_layout layout;
++    if (!dovi_out_layout(dst->imgfmt, &layout))
++        return false;
++
++    if (!p->dovi)
++        p->dovi = dovi_create(p, ctx);
++    struct dovi_state *d = p->dovi;
++
++    if (!d->planes || d->planes->w != dst->w || d->planes->h != dst->h) {
++        talloc_free(d->planes);
++        d->planes = mp_image_alloc(pixfmt2imgfmt(AV_PIX_FMT_YUV444P16), dst->w, dst->h);
++        if (!d->planes)
++            return false;
++        talloc_steal(d, d->planes);
++    }
++    // Same color system and levels as the source: libswscale only scales and
++    // resamples the chroma, the values stay base layer codes.
++    d->planes->params.color = src->params.color;
++    d->planes->params.repr = src->params.repr;
++    d->planes->params.chroma_location = src->params.chroma_location;
++    if (mp_sws_scale(d->sws, d->planes, src) < 0)
++        return false;
++
++    if (!d->lut_ok || memcmp(&d->meta, meta, sizeof(*meta)) != 0)
++        dovi_build_lut(d, meta);
++
++    if (!d->active) {
++        MP_VERBOSE(ctx, "sw: decoding Dolby Vision on the CPU.\n");
++        d->active = true;
++    }
++
++    const int n = DOVI_LUT_SIZE;
++    const float scale = (n - 1) / 65535.0f;
++    const int sy = n * 3, sx = n * n * 3;
++    const float (*mat)[3] = (const float (*)[3])d->lms_to_rgb;
++    for (int y = 0; y < dst->h; y++) {
++        const uint16_t *pi = (const uint16_t *)(d->planes->planes[0] + y * d->planes->stride[0]);
++        const uint16_t *pp = (const uint16_t *)(d->planes->planes[1] + y * d->planes->stride[1]);
++        const uint16_t *pt = (const uint16_t *)(d->planes->planes[2] + y * d->planes->stride[2]);
++        uint8_t *out = dst->planes[0] + y * dst->stride[0];
++        for (int x = 0; x < dst->w; x++) {
++            float fx = pi[x] * scale, fy = pp[x] * scale, fz = pt[x] * scale;
++            int ix = MPMIN((int)fx, n - 2), iy = MPMIN((int)fy, n - 2),
++                iz = MPMIN((int)fz, n - 2);
++            float dx = fx - ix, dy = fy - iy, dz = fz - iz;
++            const float *q = &d->lut[((ix * n + iy) * n + iz) * 3];
++            float lin[3];
++            for (int c = 0; c < 3; c++) {
++                float c00 = q[c] + (q[3 + c] - q[c]) * dz;
++                float c01 = q[sy + c] + (q[sy + 3 + c] - q[sy + c]) * dz;
++                float c10 = q[sx + c] + (q[sx + 3 + c] - q[sx + c]) * dz;
++                float c11 = q[sx + sy + c] + (q[sx + sy + 3 + c] - q[sx + sy + c]) * dz;
++                float c0 = c00 + (c01 - c00) * dy;
++                float c1 = c10 + (c11 - c10) * dy;
++                float f = dovi_clamp(c0 + (c1 - c0) * dx, 0.0f, 1.0f) * DOVI_CURVE_SIZE;
++                int k = MPMIN((int)f, DOVI_CURVE_SIZE - 1);
++                lin[c] = d->eotf[k] + (d->eotf[k + 1] - d->eotf[k]) * (f - k);
++            }
++            uint8_t *px = out + x * layout.bytes;
++            for (int i = 0; i < layout.bytes; i++)
++                px[i] = 255;
++            for (int c = 0; c < 3; c++) {
++                float v = mat[c][0] * lin[0] + mat[c][1] * lin[1] + mat[c][2] * lin[2];
++                v = dovi_clamp(v, 0.0f, 1.0f);
++                px[layout.rgb[c]] = d->oetf[(int)(sqrtf(sqrtf(v)) * DOVI_CURVE_SIZE + 0.5f)];
++            }
++        }
++    }
++    return true;
++}
++
+ static int init(struct render_backend *ctx, mpv_render_param *params)
+ {
+     ctx->priv = talloc_zero(NULL, struct priv);
+@@ -175,7 +460,9 @@
+         struct mp_image dst = wrap_img;
+         mp_image_crop_rc(&dst, p->dst_rc);
+ 
+-        if (mp_sws_scale(p->sws, &dst, &src) < 0) {
++        if (dovi_render(ctx, &dst, &src)) {
++            // done
++        } else if (mp_sws_scale(p->sws, &dst, &src) < 0) {
+             mp_image_clear(&wrap_img, 0, 0, wrap_img.w, wrap_img.h);
+             return MPV_ERROR_GENERIC;
+         }
