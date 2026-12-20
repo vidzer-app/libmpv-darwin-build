@@ -54,6 +54,7 @@ let
     patch -p1 <${../../../patches/mpv-ios-gl-regular-texture-formats.patch}
     patch -p1 <${../../../patches/mpv-sw-render-dovi.patch}
     patch -p1 <${../../../patches/mpv-gpu-next-bgra-overlay-fallback.patch}
+    patch -p1 <${../../../patches/mpv-vo-avfoundation.patch}
     if [ "${variant}" == "${variants.audio}" ]; then
       patch -p1 <${../../../patches/mpv-remove-libass.patch}
     fi
@@ -173,6 +174,7 @@ pkgs.stdenvNoCC.mkDerivation {
       -Dvaapi-x11=disabled `# VAAPI (X11 support)`
       -Dx11-clipboard=disabled `# X11 clipboard`
       -Dvulkan=disabled `# Vulkan context support`
+      -Dvo-avfoundation=disabled `# Vidzer: AVFoundation video output (AVSampleBufferDisplayLayer)`
       -Dwayland=disabled `# Wayland`
       -Dx11=disabled `# X11`
       -Dxv=disabled `# Xv video output`
@@ -248,6 +250,9 @@ pkgs.stdenvNoCC.mkDerivation {
     IOS_VIDEO_OPTIONS=(
       `# hwaccel features`
       -Dios-gl=enabled `# iOS OpenGL ES hardware decoding interop support`
+
+      `# video output features`
+      -Dvo-avfoundation=enabled `# Vidzer: native HDR output and system PiP on one layer`
     )
 
     OPTIONS=("''${DISABLE_ALL_OPTIONS[@]}")
