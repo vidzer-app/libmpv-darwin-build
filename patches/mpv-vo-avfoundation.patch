@@ -6,6 +6,226 @@ streamyfin/MPVKit (LGPL-3.0) commit da4507ff
 Everything on top of it is written for Vidzer. Regenerate from a git tree of
 the patched mpv source: git diff <commit after the other Vidzer patches> HEAD.
 
+diff --git a/demux/demux.c b/demux/demux.c
+index 296993b..32a6722 100644
+--- a/demux/demux.c
++++ b/demux/demux.c
+@@ -405,6 +405,8 @@ struct demux_stream {
+                             // if false, this stream is disabled, or passively
+                             // read (like subtitles)
+     bool still_image;       // stream consists of multiple sparse still images
++    bool discard;           // the demuxer consumes the packets itself,
++                            // see demuxer_set_stream_discard()
+     bool refreshing;        // finding old position after track switches
+     bool eof;               // end of demuxed stream? (true if no more packets)
+     struct mp_codec_params *staged_codec; // next sh->codec, see demux_update()
+@@ -2814,6 +2816,27 @@ static struct demux_packet *read_packet_from_cache(struct demux_internal *in,
+     return pkt;
+ }
+ 
++// Consume packets of discarded streams up to the timestamp a reader of another
++// stream got to, as if they were decoded along with it.
++static void consume_discarded(struct demux_internal *in, double ts)
++{
++    for (int n = 0; n < in->num_streams; n++) {
++        struct demux_stream *ds = in->streams[n]->ds;
++        if (!ds->discard)
++            continue;
++        while (ds->reader_head) {
++            struct demux_packet *dp = ds->reader_head;
++            double dp_ts = MP_PTS_OR_DEF(dp->dts, dp->pts);
++            if (dp_ts != MP_NOPTS_VALUE) {
++                if (dp_ts > ts)
++                    break;
++                ds->base_ts = dp_ts;
++            }
++            advance_reader_head(ds);
++        }
++    }
++}
++
+ // Returns:
+ //   < 0: EOF was reached, *res is not set
+ //  == 0: no new packet yet, wait, *res is not set
+@@ -2827,6 +2850,10 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+         return -1;
+     if (in->blocked)
+         return 0;
++    if (ds->discard) {
++        ds->need_wakeup = true;
++        return 0;
++    }
+ 
+     if (ds->sh->attached_picture) {
+         ds->eof = true;
+@@ -2922,8 +2949,11 @@ static int dequeue_packet(struct demux_stream *ds, double min_pts,
+     }
+ 
+     double ts = MP_PTS_OR_DEF(pkt->dts, pkt->pts);
+-    if (ts != MP_NOPTS_VALUE)
++    if (ts != MP_NOPTS_VALUE) {
+         ds->base_ts = ts;
++        if (ds->type != STREAM_SUB)
++            consume_discarded(in, ts);
++    }
+ 
+     if (pkt->keyframe && ts != MP_NOPTS_VALUE) {
+         // Update bitrate - only at keyframe points, because we use the
+@@ -4337,6 +4367,43 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+     mp_mutex_unlock(&in->lock);
+ }
+ 
++static void set_stream_discard(struct demux_internal *in,
++                               struct sh_stream *stream, bool discard)
++{
++    struct demux_stream *ds = stream->ds;
++    if (ds->discard == discard)
++        return;
++    MP_VERBOSE(in, "%s packets of track %d\n", discard ? "discard" : "return",
++               stream->index);
++    ds->discard = discard;
++    ds->need_wakeup = true;
++    wakeup_ds(ds);
++}
++
++// Set whether packets of the given stream (and of the streams depending on it)
++// are discarded: they are not returned to the reader (which waits), but the
++// demuxer consumes them itself at the position the readers of the other
++// audio/video streams got to. So reading and caching go on as if a decoder read
++// them, and the other streams play on without one. When packets are returned
++// again, the reader is somewhere in the middle of the stream; the caller is
++// expected to seek.
++void demuxer_set_stream_discard(struct demuxer *demuxer,
++                                struct sh_stream *stream, bool discard)
++{
++    struct demux_internal *in = demuxer->in;
++    mp_mutex_lock(&in->lock);
++    set_stream_discard(in, stream, discard);
++    if (stream->group && !stream->dependent_track) {
++        for (int i = 0; i < stream->group->num_members; i++) {
++            struct sh_stream *m = stream->group->members[i];
++            if (m && m != stream && m->dependent_track)
++                set_stream_discard(in, m, discard);
++        }
++    }
++    mp_cond_signal(&in->wakeup);
++    mp_mutex_unlock(&in->lock);
++}
++
+ void demux_set_stream_group(struct demuxer *demuxer,
+                             struct sh_stream_group *group)
+ {
+diff --git a/demux/demux.h b/demux/demux.h
+index 00e3f5a..60e3679 100644
+--- a/demux/demux.h
++++ b/demux/demux.h
+@@ -357,6 +357,8 @@ void demuxer_select_track(struct demuxer *demuxer, struct sh_stream *stream,
+                           double ref_pts, bool selected);
+ void demuxer_refresh_track(struct demuxer *demuxer, struct sh_stream *stream,
+                            double ref_pts);
++void demuxer_set_stream_discard(struct demuxer *demuxer,
++                                struct sh_stream *stream, bool discard);
+ 
+ int demuxer_help(struct mp_log *log, const m_option_t *opt, struct bstr name);
+ 
+diff --git a/filters/f_decoder_wrapper.c b/filters/f_decoder_wrapper.c
+index 7a2ed91..e4f0c15 100644
+--- a/filters/f_decoder_wrapper.c
++++ b/filters/f_decoder_wrapper.c
+@@ -214,6 +214,9 @@ struct priv {
+ 
+     int play_dir;
+ 
++    // No decoder while set, see mp_decoder_wrapper_set_suspended().
++    bool suspended;
++
+     // --- The following fields can be accessed only from the mp_decoder_wrapper
+     //     user thread.
+     struct mp_decoder_wrapper public;
+@@ -430,6 +433,12 @@ static bool reinit_decoder(struct priv *p)
+     reset_decoder(p);
+     p->has_broken_packet_pts = -10; // needs 10 packets to reach decision
+ 
++    // The decoder is created when the wrapper is resumed.
++    if (p->suspended) {
++        update_cached_values(p);
++        return true;
++    }
++
+     const struct mp_decoder_fns *driver = NULL;
+     struct mp_decoder_list *list = NULL;
+     char *user_list = NULL;
+@@ -544,6 +553,38 @@ bool mp_decoder_wrapper_reinit(struct mp_decoder_wrapper *d)
+     return res;
+ }
+ 
++bool mp_decoder_wrapper_set_suspended(struct mp_decoder_wrapper *d,
++                                      bool suspended)
++{
++    struct priv *p = d->f->priv;
++    if (p->is_group) {
++        bool changed = false;
++        for (int i = 0; i < p->num_children; i++)
++            changed |= mp_decoder_wrapper_set_suspended(p->children[i], suspended);
++        return changed;
++    }
++    thread_lock(p);
++    bool changed = p->suspended != suspended;
++    if (changed) {
++        MP_VERBOSE(p, "%s decoder.\n", suspended ? "Suspending" : "Resuming");
++        p->suspended = suspended;
++        // Without a decoder, no packets are read and EOF is returned.
++        if (suspended) {
++            if (p->decoder)
++                talloc_free(p->decoder->f);
++            p->decoder = NULL;
++            reset_decoder(p);
++            update_cached_values(p);
++        } else {
++            reinit_decoder(p);
++        }
++    }
++    thread_unlock(p);
++    if (changed)
++        mp_filter_wakeup(p->decf);
++    return changed;
++}
++
+ void mp_decoder_wrapper_set_extra_hw_frames(struct mp_decoder_wrapper *d, int n)
+ {
+     struct priv *p = d->f->priv;
+@@ -1086,8 +1127,13 @@ static void read_frame(struct priv *p)
+     struct mp_frame frame = {0};
+ 
+     if (!p->decoder) {
+-        if (mp_pin_in_needs_data(pin))
++        // Return EOF once, like with a decoder. (Repeated EOFs never fill the
++        // async output queue, which would keep the decoder thread busy.) This
++        // also keeps a resumed decoder from reading before the reset.
++        if (!p->eof_output && mp_pin_in_needs_data(pin)) {
+             mp_pin_in_write(pin, MP_EOF_FRAME);
++            p->eof_output = true;
++        }
+         return;
+     }
+     if (!mp_pin_in_needs_data(pin))
+diff --git a/filters/f_decoder_wrapper.h b/filters/f_decoder_wrapper.h
+index b39d3f5..94c742c 100644
+--- a/filters/f_decoder_wrapper.h
++++ b/filters/f_decoder_wrapper.h
+@@ -94,6 +94,12 @@ void mp_decoder_wrapper_get_video_dec_params(struct mp_decoder_wrapper *d,
+ 
+ bool mp_decoder_wrapper_reinit(struct mp_decoder_wrapper *d);
+ 
++// Suspend decoding: the decoder is destroyed, no packets are read, and EOF is
++// returned (also after a reset, so the player can seek). Resuming creates a new
++// decoder; the caller is expected to seek. Returns whether the state changed.
++bool mp_decoder_wrapper_set_suspended(struct mp_decoder_wrapper *d,
++                                      bool suspended);
++
+ struct mp_decoder {
+     // Bidirectional filter; takes MP_FRAME_PACKET for input.
+     struct mp_filter *f;
 diff --git a/meson.build b/meson.build
 index 7c60ff6..79cf937 100644
 --- a/meson.build
@@ -45,7 +265,7 @@ index 3211082..1293529 100644
  option('egl-android', type: 'feature', value: 'auto', description: 'Android EGL support')
  option('egl-angle', type: 'feature', value: 'auto', description: 'OpenGL ANGLE headers')
 diff --git a/options/options.c b/options/options.c
-index 89eef56..ee0e47e 100644
+index 89eef56..f9bdee4 100644
 --- a/options/options.c
 +++ b/options/options.c
 @@ -109,6 +109,7 @@ extern const struct m_sub_options wayland_conf;
@@ -56,7 +276,15 @@ index 89eef56..ee0e47e 100644
  
  extern const struct m_sub_options mp_sub_filter_opts;
  
-@@ -986,6 +987,10 @@ static const m_option_t mp_opts[] = {
+@@ -771,6 +772,7 @@ static const m_option_t mp_opts[] = {
+     {"audio-wait-open", OPT_FLOAT(audio_wait_open), M_RANGE(0, 60)},
+     {"force-window", OPT_CHOICE(force_vo,
+         {"no", 0}, {"yes", 1}, {"immediate", 2})},
++    {"video-suspend", OPT_BOOL(video_suspend)},
+ 
+     {"volume-max", OPT_FLOAT(softvol_max), M_RANGE(100, 1000)},
+     // values <0 for volume and mute are legacy and ignored
+@@ -986,6 +988,10 @@ static const m_option_t mp_opts[] = {
      {"", OPT_SUBSTRUCT(macos_opts, macos_conf)},
  #endif
  
@@ -68,10 +296,18 @@ index 89eef56..ee0e47e 100644
      {"", OPT_SUBSTRUCT(drm_opts, drm_conf)},
  #endif
 diff --git a/options/options.h b/options/options.h
-index 063fef8..e2d1c9e 100644
+index 063fef8..b8fb785 100644
 --- a/options/options.h
 +++ b/options/options.h
-@@ -428,6 +428,7 @@ typedef struct MPOpts {
+@@ -210,6 +210,7 @@ typedef struct MPOpts {
+     bool audio_stream_silence;
+     float audio_wait_open;
+     int force_vo;
++    bool video_suspend;
+     float softvol_volume;
+     int rgain_mode;
+     float rgain_preamp;         // Set replaygain pre-amplification
+@@ -428,6 +429,7 @@ typedef struct MPOpts {
      struct d3d11_opts *d3d11_opts;
      struct d3d11va_opts *d3d11va_opts;
      struct macos_opts *macos_opts;
@@ -79,6 +315,113 @@ index 063fef8..e2d1c9e 100644
      struct drm_opts *drm_opts;
      struct wingl_opts *wingl_opts;
      struct cuda_opts *cuda_opts;
+diff --git a/player/command.c b/player/command.c
+index ab2b30c..87975d0 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -8743,6 +8743,9 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     if (opt_ptr == &opts->force_vo)
+         handle_force_window(mpctx, false);
+ 
++    if (opt_ptr == &opts->video_suspend)
++        update_video_suspend(mpctx);
++
+     if (opt_ptr == &opts->image_display_duration && mpctx->vo_chain
+         && mpctx->vo_chain->is_sparse && !mpctx->ao_chain
+         && mpctx->video_status == STATUS_DRAINING)
+diff --git a/player/core.h b/player/core.h
+index 2e80019..1dcba64 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -699,6 +699,7 @@ void reset_video_state(struct MPContext *mpctx);
+ int init_video_decoder(struct MPContext *mpctx, struct track *track);
+ void uninit_video_decoder(struct MPContext *mpctx);
+ void reinit_video_decoder(struct MPContext *mpctx);
++void update_video_suspend(struct MPContext *mpctx);
+ void reinit_video_chain(struct MPContext *mpctx);
+ void reinit_video_chain_src(struct MPContext *mpctx, struct track *track);
+ int reinit_video_filters(struct MPContext *mpctx);
+diff --git a/player/playloop.c b/player/playloop.c
+index 234574a..076b1ce 100644
+--- a/player/playloop.c
++++ b/player/playloop.c
+@@ -1293,6 +1293,10 @@ static void handle_eof(struct MPContext *mpctx)
+      * drains and the menu frame is shown. Hold it until the user navigates,
+      * rather than ending the file. */
+     prevent_eof |= mpctx->disc_nav_still_frame;
++    /* Suspended video (--video-suspend) is at EOF while the stream goes on.
++     * Without audio, nothing plays meanwhile: wait for the resume. */
++    prevent_eof |= mpctx->opts->video_suspend && mpctx->vo_chain &&
++                   !mpctx->ao_chain;
+     /* It's possible for the user to simultaneously switch both audio
+      * and video streams to "disabled" at runtime. Handle this by waiting
+      * rather than immediately stopping playback due to EOF.
+diff --git a/player/video.c b/player/video.c
+index be4d803..db9c2b2 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -137,11 +137,22 @@ void uninit_video_out(struct MPContext *mpctx)
+     }
+ }
+ 
++// See update_video_suspend(). Returns whether the decoder state changed.
++static bool set_video_suspended(struct track *track, bool suspend)
++{
++    if (track->demuxer && track->stream)
++        demuxer_set_stream_discard(track->demuxer, track->stream, suspend);
++    return track->dec && mp_decoder_wrapper_set_suspended(track->dec, suspend);
++}
++
+ static void vo_chain_uninit(struct vo_chain *vo_c)
+ {
+     struct track *track = vo_c->track;
+     if (track) {
+         mp_assert(track->vo_c == vo_c);
++        // The stream may be selected again later, while not suspended.
++        if (track->demuxer && track->stream)
++            demuxer_set_stream_discard(track->demuxer, track->stream, false);
+         track->vo_c = NULL;
+         if (vo_c->dec_src)
+             mp_assert(track->dec->f->pins[0] == vo_c->dec_src);
+@@ -193,6 +204,10 @@ int init_video_decoder(struct MPContext *mpctx, struct track *track)
+     if (!track->dec)
+         goto err_out;
+ 
++    // (A suspended decoder is created on resume.)
++    if (track->vo_c && mpctx->opts->video_suspend)
++        set_video_suspended(track, true);
++
+     if (sh_stream_dependent_sibling(track->stream))
+         mp_decoder_wrapper_set_extra_hw_frames(track->dec, MP_ENHANCEMENT_PAIR_QUEUE_MAX);
+ 
+@@ -254,6 +269,27 @@ void uninit_video_decoder(struct MPContext *mpctx)
+     vo_c->dec_src = NULL;
+ }
+ 
++// Apply --video-suspend: without the video decoder, the video chain stays at
++// EOF with the last frame on the VO, and the video packets are only cached,
++// while the rest plays on. Used by applications that cannot use the decoder
++// for a while, e.g. while in the background on iOS, where VideoToolbox stops
++// working and the software decoder fallback would stay after that.
++// Resuming creates a new decoder and seeks to the current position.
++void update_video_suspend(struct MPContext *mpctx)
++{
++    struct vo_chain *vo_c = mpctx->vo_chain;
++    struct track *track = vo_c ? vo_c->track : NULL;
++    if (!track || !track->dec)
++        return;
++    bool suspend = mpctx->opts->video_suspend;
++    if (!set_video_suspended(track, suspend))
++        return;
++    MP_VERBOSE(mpctx, "video decoding %s\n", suspend ? "suspended" : "resumed");
++    if (!suspend)
++        issue_refresh_seek(mpctx, MPSEEK_EXACT);
++    mp_wakeup_core(mpctx);
++}
++
+ // Create a new decoder for the track and restart the chain with it.
+ void reinit_video_decoder(struct MPContext *mpctx)
+ {
 diff --git a/video/out/vo.c b/video/out/vo.c
 index 5ca16ce..09b535c 100644
 --- a/video/out/vo.c
