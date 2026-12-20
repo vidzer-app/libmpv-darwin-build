@@ -21,6 +21,8 @@
 //   decoded one after tone mapping, with zero-copy and with copy-back,
 //   and the software decoded one is right at all (10-bit planes are integer
 //   textures here, see patches/libplacebo-gles-half-float-fbo.patch).
+// - gpu-next maps that HDR10 clip to the same SDR colours as on macOS (the
+//   gamut mapping LUT, patches/libplacebo-gles-gamut-lut-float.patch).
 // Finally mpv_terminate_destroy() must return.
 #import <AVFoundation/AVFoundation.h>
 #import <CoreVideo/CoreVideo.h>
@@ -32,6 +34,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include <Mpv/client.h>
 #include <Mpv/render_gl.h>
@@ -504,9 +507,33 @@ static void check_hdr_software_values(const char *renderer, NSURL *clip) {
   free(sw);
 }
 
+// gpu-next maps HDR to SDR with a gamut mapping 3D LUT. libplacebo wanted a
+// 16-bit UNORM texture for it, which iOS GLES doesn't have, and silently fell
+// back to showing the BT.2020 values as BT.709 (washed out, the left half's
+// red turned pink). The expected colours are what gpu-next renders for the
+// same clip on macOS (patches/libplacebo-gles-gamut-lut-float.patch).
+static void check_hdr_sdr_colours(unsigned char *pixels) {
+  if (!pixels)
+    return;
+  static const int expect_left[3] = {241, 63, 41}, expect_right[3] = {0, 36, 146};
+  const unsigned char *l = pixels + ((H / 2) * W + W / 4) * 4;
+  const unsigned char *r = pixels + ((H / 2) * W + 3 * W / 4) * 4;
+  int worst = 0;
+  for (int c = 0; c < 3; c++) {
+    worst = MAX(worst, abs(l[c] - expect_left[c]));
+    worst = MAX(worst, abs(r[c] - expect_right[c]));
+  }
+  report(worst <= 10,
+         [NSString stringWithFormat:@"gpu-next HDR10: SDR colours left=(%d,%d,%d) right=(%d,%d,%d) "
+                                    @"like macOS (max diff %d)",
+                                    l[0], l[1], l[2], r[0], r[1], r[2], worst]);
+}
+
 static void check_hdr_video(const char *renderer, NSURL *clip) {
   NSString *sw_label = [NSString stringWithFormat:@"%s HDR10 hwdec=no", renderer];
   unsigned char *sw = play_first_frame(renderer, clip, "no", sw_label);
+  if (strcmp(renderer, "gpu-next") == 0)
+    check_hdr_sdr_colours(sw);
   const char *hwdecs[] = {"videotoolbox", "videotoolbox-copy"};
   for (int i = 0; i < 2; i++) {
     NSString *label = [NSString stringWithFormat:@"%s HDR10 hwdec=%s", renderer, hwdecs[i]];

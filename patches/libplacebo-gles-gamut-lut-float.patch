@@ -1,0 +1,104 @@
+--- a/src/shaders/colorspace.c
++++ b/src/shaders/colorspace.c
+@@ -1708,7 +1708,8 @@
+ 
+ static void visualize_gamut_map(pl_shader sh, pl_rect2df rc,
+                                 ident_t lut, float hue, float theta,
+-                                const struct pl_gamut_map_params *params)
++                                const struct pl_gamut_map_params *params,
++                                float chroma_offset)
+ {
+     ident_t ipt2lms = SH_MAT3(pl_ipt_ipt2lms);
+     ident_t lms2rgb_src = SH_MAT3(pl_ipt_lms2rgb(&params->input_gamut));
+@@ -1757,7 +1758,7 @@
+          "idx.y = 2.0 * length(ipt.yz);                         \n"
+          "idx.z = %f * atan(ipt.z, ipt.y) + 0.5;                \n"
+          "vec3 mapped = "$"(idx).xyz;                           \n"
+-         "mapped.yz -= vec2(32768.0/65535.0);                   \n"
++         "mapped.yz -= vec2(%f);                                \n"
+          "float mappedhue = atan(mapped.z, mapped.y);           \n"
+          "float mappedchroma = length(mapped.yz);               \n"
+          "ipt = mapped;                                         \n"
+@@ -1801,7 +1802,7 @@
+          lms2rgb_src,
+          lms2rgb_dst,
+          0.5f / M_PI,
+-         lut);
++         lut, chroma_offset);
+ }
+ 
+ static void ipt_convert(pl_shader sh, ident_t rgb2lms, ident_t lms2ipt,
+@@ -1865,12 +1866,30 @@
+     const int lut_size = params->width * params->height * params->depth;
+     void *tmp = pl_alloc(NULL, lut_size * sizeof(float) * lut_params->lut_stride);
+     pl_gamut_map_generate(tmp, lut_params);
++    pl_assert(lut_params->lut_stride == 3);
++    pl_assert(params->comps == 4);
++
++    if (params->fmt && params->fmt->type == PL_FMT_FLOAT) {
++        // Vidzer patch: float texture (no 16-bit UNORM, see
++        // pl_shader_color_map_ex), so chroma is stored signed, without the
++        // UNORM offset; the shader skips that offset too.
++        const float *fin = tmp;
++        float *fout = data;
++        for (int i = 0; i < lut_size; i++) {
++            fout[0] = fin[0];
++            fout[1] = fin[1];
++            fout[2] = fin[2];
++            fout[3] = 0.0f;
++            fin  += 3;
++            fout += 4;
++        }
++        pl_free(tmp);
++        return;
++    }
+ 
+     // Convert to 16-bit unsigned integer for GPU texture
+     const float *in = tmp;
+     uint16_t *out = data;
+-    pl_assert(lut_params->lut_stride == 3);
+-    pl_assert(params->comps == 4);
+     for (int i = 0; i < lut_size; i++) {
+         out[0] = PL_CLAMP(roundf(in[0] * UINT16_MAX), 0, UINT16_MAX);
+         out[1] = PL_CLAMP(roundf(in[1] * UINT16_MAX + 32768), 0, UINT16_MAX);
+@@ -2121,6 +2140,14 @@
+     }
+ 
+     pl_fmt gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_UNORM, 4, 16, 16, PL_FMT_CAP_LINEAR);
++    if (!gamut_fmt) {
++        // Vidzer patch: GLES without GL_EXT_texture_norm16 (iOS) has no 16-bit
++        // UNORM textures, which silently turned every HDR gamut mapping into
++        // the `saturation` fallback below (BT.2020 values shown as BT.709:
++        // washed out, dull). Half floats are filterable in GLES 3.0, so keep
++        // the LUT in a float texture (filled by fill_gamut_lut accordingly).
++        gamut_fmt = pl_find_fmt(SH_GPU(sh), PL_FMT_FLOAT, 4, 16, 32, PL_FMT_CAP_LINEAR);
++    }
+     if (!gamut_fmt) {
+         gamut.function = &pl_gamut_map_saturation;
+         can_fast = true;
+@@ -2399,11 +2426,13 @@
+              "idx.x = "$" * ipt.x + "$";            \n"
+              "idx.y = 2.0 * length(ipt.yz);         \n"
+              "idx.z = %f * atan(ipt.z, ipt.y) + 0.5;\n"
+-             "ipt = "$"(idx).xyz;                   \n"
+-             "ipt.yz -= vec2(32768.0/65535.0);      \n",
++             "ipt = "$"(idx).xyz;                   \n",
+              SH_FLOAT(1.0f / lut_range),
+              SH_FLOAT(-gamut.min_luma / lut_range),
+              0.5f / M_PI, lut);
++        // Vidzer patch: only the UNORM LUT stores chroma with an offset.
++        if (gamut_fmt->type != PL_FMT_FLOAT)
++            GLSL("ipt.yz -= vec2(32768.0/65535.0);      \n");
+ 
+         if (params->show_clipping) {
+             GLSL("clip_lo = clip_lo || any(lessThan(idx, vec3(0.0)));    \n"
+@@ -2413,7 +2442,8 @@
+         if (params->visualize_lut) {
+             visualize_gamut_map(sh, params->visualize_rect, lut,
+                                 params->visualize_hue, params->visualize_theta,
+-                                &gamut);
++                                &gamut,
++                                gamut_fmt->type == PL_FMT_FLOAT ? 0.0f : 32768.0f / 65535.0f);
+         }
+     }
+ 

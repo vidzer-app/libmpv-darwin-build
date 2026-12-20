@@ -36,6 +36,7 @@ let
     cp -r ${vulkanHeaders} src/3rdparty/Vulkan-Headers
     patch -d src -p1 <${../../../patches/libplacebo-fix-apple-gl-pbo-row-length.patch}
     patch -d src -p1 <${../../../patches/libplacebo-gles-half-float-fbo.patch}
+    patch -d src -p1 <${../../../patches/libplacebo-gles-gamut-lut-float.patch}
     cp -r src $out
   '';
 in
