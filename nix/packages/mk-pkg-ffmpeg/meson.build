@@ -40,7 +40,7 @@ disable_all_options = [
 
 common_options = [
     '--prefix=@PREFIX@',
-    '--enable-small', # reduce libs size
+    '--disable-small', # Vidzer: -O3; --enable-small made TrueHD decoding ~1.7x and av_crc ~4.7x slower on iOS
     '--enable-optimizations',
     '--enable-shared',
     '--enable-network',

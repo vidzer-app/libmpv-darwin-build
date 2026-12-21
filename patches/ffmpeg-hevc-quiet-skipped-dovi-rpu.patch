@@ -1,0 +1,26 @@
+Vidzer: do not warn about the RPU of a skipped HEVC picture
+
+The decoder stores the Dolby Vision RPU found at the end of an access unit
+and hands it to the picture started from that unit. When the picture is not
+decoded, e.g. non-reference pictures skipped during a precise seek, the RPU
+stays behind and the next unit logged "Multiple Dolby Vision RPUs found in
+one AU" at warning level, once per skipped picture (hundreds per minute of
+seeking). Drop it at debug level instead.
+
+--- a/libavcodec/hevc/hevcdec.c
++++ b/libavcodec/hevc/hevcdec.c
+@@ -3754,9 +3754,13 @@
+         s->pkt.nals[s->pkt.nb_nals - 1].size > 2 && !s->pkt.nals[s->pkt.nb_nals - 1].nuh_layer_id
+         && !s->pkt.nals[s->pkt.nb_nals - 1].temporal_id) {
+         H2645NAL *nal = &s->pkt.nals[s->pkt.nb_nals - 1];
++        // Only the last NAL of an access unit is checked, so a leftover RPU
++        // belongs to an earlier one whose picture was never started: a
++        // non-reference picture skipped while seeking, for example. Nothing
++        // is wrong then, and a warning per skipped picture floods the log.
+         if (s->rpu_buf) {
+             av_buffer_unref(&s->rpu_buf);
+-            av_log(s->avctx, AV_LOG_WARNING, "Multiple Dolby Vision RPUs found in one AU. Skipping previous.\n");
++            av_log(s->avctx, AV_LOG_DEBUG, "Dropping the Dolby Vision RPU of a picture that was not decoded.\n");
+         }
+ 
+         s->rpu_buf = av_buffer_alloc(nal->raw_size - 2);
