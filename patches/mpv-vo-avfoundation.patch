@@ -446,10 +446,10 @@ index 5ca16ce..09b535c 100644
  #endif
 diff --git a/video/out/vo_avfoundation.m b/video/out/vo_avfoundation.m
 new file mode 100644
-index 0000000..e6223e7
+index 0000000..887f005
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,2190 @@
+@@ -0,0 +1,2219 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -1232,13 +1232,28 @@ index 0000000..e6223e7
 +    }
 +}
 +
-+static void set_attachment(CVBufferRef buf, CFStringRef key, CFTypeRef value)
++// Decoded buffers are IOSurface-backed, so every attachment written to or
++// removed from one is a kernel call, and the decoder has usually tagged the
++// buffer with the same values already. A buffer whose attachments changed
++// also costs more to enqueue. Touch an attachment only when it differs.
++// Returns whether the buffer changed.
++static bool set_attachment(CVBufferRef buf, CFStringRef key, CFTypeRef value)
 +{
++    CVAttachmentMode mode = kCVAttachmentMode_ShouldNotPropagate;
++    CFTypeRef old = CVBufferCopyAttachment(buf, key, &mode);
++    bool same = value ? old && mode == kCVAttachmentMode_ShouldPropagate &&
++                        CFEqual(old, value)
++                      : !old;
++    if (old)
++        CFRelease(old);
++    if (same)
++        return false;
 +    if (value) {
 +        CVBufferSetAttachment(buf, key, value, kCVAttachmentMode_ShouldPropagate);
 +    } else {
 +        CVBufferRemoveAttachment(buf, key);
 +    }
++    return true;
 +}
 +
 +static void put_be16(uint8_t *d, unsigned v)
@@ -1358,9 +1373,17 @@ index 0000000..e6223e7
 +    base_layer_color(mpi, dovi, &prim, &trc, &sys);
 +    bool is_dovi = mpi->params.repr.sys == PL_COLOR_SYSTEM_DOLBYVISION;
 +
-+    set_attachment(buf, kCVImageBufferColorPrimariesKey, cv_primaries(prim));
-+    set_attachment(buf, kCVImageBufferTransferFunctionKey, cv_transfer(trc));
-+    set_attachment(buf, kCVImageBufferYCbCrMatrixKey, cv_matrix(sys));
++    bool changed = false;
++    changed |= set_attachment(buf, kCVImageBufferColorPrimariesKey, cv_primaries(prim));
++    changed |= set_attachment(buf, kCVImageBufferTransferFunctionKey, cv_transfer(trc));
++    changed |= set_attachment(buf, kCVImageBufferYCbCrMatrixKey, cv_matrix(sys));
++    // The decoder also attaches a CGColorSpace derived from its own tags, and
++    // the system may prefer it to the tags. Once a tag differs (a guess for a
++    // stream without color information, the Profile 5 base layer) it no
++    // longer matches: drop it and let the tags speak. Not read first: on iOS
++    // reading it back means parsing an ICC profile.
++    if (changed)
++        CVBufferRemoveAttachment(buf, kCVImageBufferCGColorSpaceKey);
 +    CFStringRef loc = cv_chroma_location(mpi->params.chroma_location);
 +    set_attachment(buf, kCVImageBufferChromaLocationTopFieldKey, loc);
 +    set_attachment(buf, kCVImageBufferChromaLocationBottomFieldKey, loc);
@@ -2275,21 +2298,6 @@ index 0000000..e6223e7
 +    if (replace || p->paused)
 +        avf_flush(p->layer, false);
 +
-+    if (!p->format_desc ||
-+        !CMVideoFormatDescriptionMatchesImageBuffer(p->format_desc, buf))
-+    {
-+        if (p->format_desc)
-+            CFRelease(p->format_desc);
-+        p->format_desc = NULL;
-+        OSStatus err = CMVideoFormatDescriptionCreateForImageBuffer(
-+            kCFAllocatorDefault, buf, &p->format_desc);
-+        if (err != noErr || !p->format_desc) {
-+            MP_ERR(vo, "Failed to create a format description: %d\n", (int)err);
-+            p->format_desc = NULL;
-+            return false;
-+        }
-+    }
-+
 +    CMSampleTimingInfo timing = {
 +        .duration = kCMTimeInvalid,
 +        .presentationTimeStamp = kCMTimeInvalid,
@@ -2298,9 +2306,30 @@ index 0000000..e6223e7
 +    if (p->timebase)
 +        timing.presentationTimeStamp = presentation_time(vo, frame, replace);
 +
++    // Creating the sample buffer checks the format description against the
++    // buffer anyway, and every check reads the buffer's attachments back from
++    // its surface (a kernel call each time on iOS). So reuse the description
++    // and make a new one only when the check fails.
 +    CMSampleBufferRef sample = NULL;
-+    OSStatus err = CMSampleBufferCreateReadyWithImageBuffer(
-+        kCFAllocatorDefault, buf, p->format_desc, &timing, &sample);
++    OSStatus err = kCMSampleBufferError_InvalidMediaFormat;
++    if (p->format_desc) {
++        err = CMSampleBufferCreateReadyWithImageBuffer(
++            kCFAllocatorDefault, buf, p->format_desc, &timing, &sample);
++    }
++    if (err == kCMSampleBufferError_InvalidMediaFormat) {
++        if (p->format_desc)
++            CFRelease(p->format_desc);
++        p->format_desc = NULL;
++        err = CMVideoFormatDescriptionCreateForImageBuffer(
++            kCFAllocatorDefault, buf, &p->format_desc);
++        if (err != noErr || !p->format_desc) {
++            MP_ERR(vo, "Failed to create a format description: %d\n", (int)err);
++            p->format_desc = NULL;
++            return false;
++        }
++        err = CMSampleBufferCreateReadyWithImageBuffer(
++            kCFAllocatorDefault, buf, p->format_desc, &timing, &sample);
++    }
 +    if (err != noErr || !sample) {
 +        MP_ERR(vo, "Failed to create a sample buffer: %d\n", (int)err);
 +        return false;
