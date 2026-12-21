@@ -45,6 +45,8 @@ let
     patch -p1 <${../../../patches/ffmpeg-fix-vp9-hwaccel.patch}
     patch -p1 <${../../../patches/ffmpeg-fix-ios-hdr-texture.patch}
     patch -p1 <${../../../patches/ffmpeg-revert-h264-flush-get-format.patch}
+    patch -p1 <${../../../patches/ffmpeg-videotoolbox-skip-redundant-work.patch}
+    patch -p1 <${../../../patches/ffmpeg-hevc-quiet-skipped-dovi-rpu.patch}
     cd -
 
     cp ${./meson.build} $src/meson.build

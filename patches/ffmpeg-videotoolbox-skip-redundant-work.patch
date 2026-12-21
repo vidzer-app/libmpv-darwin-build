@@ -4,29 +4,31 @@ Vidzer: skip work VideoToolbox decoding repeats for nothing on every frame
   no color information, so VideoToolbox tagged every decoded buffer as
   BT.709 (matrix, primaries, transfer function and CGColorSpace), even for
   BT.2020 PQ streams. av_vt_pixbuf_set_attachments() then rewrote the tags
-  and derived a new CGColorSpace on every frame. Describe the stream's colors
-  and chroma location in the format description.
+  and derived a new CGColorSpace on every frame. Describe the stream's colors,
+  chroma location and pixel aspect ratio in the format description.
 - av_vt_pixbuf_set_attachments() wrote or removed every attachment on every
   decoded IOSurface-backed buffer, each a kernel call, then copied all
   attachments back out of the surface (another kernel call) to derive a
   CGColorSpace through ColorSync. Only touch attachments that differ, and
-  keep an existing color space when none of the attachments it is derived
-  from changed.
+  leave the color space alone when none of the attachments it is derived
+  from changed (on iOS even reading it back costs a kernel call and an ICC
+  profile to parse). An unspecified color property no longer removes the tag
+  VideoToolbox put there: for streams without color information that was
+  three removals per frame, and the application tags its own guess anyway.
 - Synchronous VTDecompressionSessionDecodeFrame() calls were always followed
   by VTDecompressionSessionWaitForAsynchronousFrames(), another round trip to
   the decoder service. Wait only when VideoToolbox reports an asynchronous
   decode, or when no frame has arrived yet.
 
-Measured on an iPhone 15 Pro, 4K24 HDR10 HEVC: the attachment work took
-about 0.8% CPU and the extra wait about 0.35%.
+Measured on an iPhone 15 Pro, 4K24 HDR10 HEVC: before, the attachment work
+took about 0.8% CPU and the extra wait about 0.35%.
 
 --- a/libavutil/hwcontext_videotoolbox.c
 +++ b/libavutil/hwcontext_videotoolbox.c
-@@ -342,6 +342,64 @@
-     CVPixelBufferRef pixbuf = (CVPixelBufferRef)hwmap->source->data[3];
+@@ -343,7 +343,65 @@
  
      CVPixelBufferUnlockBaseAddress(pixbuf, (uintptr_t)hwmap->priv);
-+}
+ }
 +
 +/**
 + * Copy one attachment of the given buffer, and the mode it is stored with.
@@ -40,7 +42,7 @@ about 0.8% CPU and the extra wait about 0.35%.
 +        if (__builtin_available(macOS 12.0, iOS 15.0, tvOS 15.0, *))
 +            return CVBufferCopyAttachment(buffer, key, mode);
 +    #endif
-+
+ 
 +    #if (TARGET_OS_OSX  && (!defined(__MAC_12_0)    || __MAC_OS_X_VERSION_MIN_REQUIRED  < __MAC_12_0))     || \
 +        (TARGET_OS_IOS  && (!defined(__IPHONE_15_0) || __IPHONE_OS_VERSION_MIN_REQUIRED < __IPHONE_15_0))  || \
 +        (TARGET_OS_TV   && (!defined(__TVOS_15_0)   || __TV_OS_VERSION_MIN_REQUIRED     < __TVOS_15_0))
@@ -84,9 +86,11 @@ about 0.8% CPU and the extra wait about 0.35%.
 +    else
 +        CVBufferRemoveAttachment(buffer, key);
 +    return 1;
- }
- 
++}
++
  static int vt_pixbuf_set_par(void *log_ctx,
+                              CVPixelBufferRef pixbuf, const AVFrame *src)
+ {
 @@ -352,7 +410,7 @@
      AVRational avpar = src->sample_aspect_ratio;
  
@@ -128,16 +132,18 @@ about 0.8% CPU and the extra wait about 0.35%.
  
      return 0;
  }
-@@ -575,43 +619,36 @@
+@@ -575,43 +619,41 @@
  {
      CGColorSpaceRef colorspace = NULL;
      CFStringRef colormatrix = NULL, colorpri = NULL, colortrc = NULL;
 +    CFNumberRef gamma_level = NULL;
-+    CFTypeRef old_colorspace;
-+    CVAttachmentMode mode = kCVAttachmentMode_ShouldNotPropagate;
      Float32 gamma = 0;
 +    int changed = 0;
  
++    // An unspecified value leaves the tag alone. VideoToolbox tags buffers
++    // from streams without color information with its own defaults; removing
++    // them on every frame only for the application to tag its own guess
++    // again costs several kernel calls per frame and says nothing more.
      colormatrix = av_map_videotoolbox_color_matrix_from_av(src->colorspace);
 -    if (colormatrix)
 -        CVBufferSetAttachment(pixbuf, kCVImageBufferYCbCrMatrixKey,
@@ -149,8 +155,9 @@ about 0.8% CPU and the extra wait about 0.35%.
 -                "Color space %s is not supported.\n",
 -                av_color_space_name(src->colorspace));
 -    }
-+    changed |= vt_cv_buffer_update_attachment(pixbuf, kCVImageBufferYCbCrMatrixKey,
-+                                              colormatrix);
++    if (src->colorspace != AVCOL_SPC_UNSPECIFIED)
++        changed |= vt_cv_buffer_update_attachment(pixbuf, kCVImageBufferYCbCrMatrixKey,
++                                                  colormatrix);
 +    if (!colormatrix && src->colorspace != AVCOL_SPC_UNSPECIFIED &&
 +        src->colorspace != AVCOL_SPC_RGB)
 +        av_log(log_ctx, AV_LOG_WARNING,
@@ -168,8 +175,9 @@ about 0.8% CPU and the extra wait about 0.35%.
 -                "Color primaries %s is not supported.\n",
 -                av_color_primaries_name(src->color_primaries));
 -    }
-+    changed |= vt_cv_buffer_update_attachment(pixbuf, kCVImageBufferColorPrimariesKey,
-+                                              colorpri);
++    if (src->color_primaries != AVCOL_PRI_UNSPECIFIED)
++        changed |= vt_cv_buffer_update_attachment(pixbuf, kCVImageBufferColorPrimariesKey,
++                                                  colorpri);
 +    if (!colorpri && src->color_primaries != AVCOL_PRI_UNSPECIFIED)
 +        av_log(log_ctx, AV_LOG_WARNING,
 +            "Color primaries %s is not supported.\n",
@@ -186,8 +194,9 @@ about 0.8% CPU and the extra wait about 0.35%.
 -                "Color transfer function %s is not supported.\n",
 -                av_color_transfer_name(src->color_trc));
 -    }
-+    changed |= vt_cv_buffer_update_attachment(pixbuf, kCVImageBufferTransferFunctionKey,
-+                                              colortrc);
++    if (src->color_trc != AVCOL_TRC_UNSPECIFIED)
++        changed |= vt_cv_buffer_update_attachment(pixbuf, kCVImageBufferTransferFunctionKey,
++                                                  colortrc);
 +    if (!colortrc && src->color_trc != AVCOL_TRC_UNSPECIFIED)
 +        av_log(log_ctx, AV_LOG_WARNING,
 +            "Color transfer function %s is not supported.\n",
@@ -195,7 +204,7 @@ about 0.8% CPU and the extra wait about 0.35%.
  
      if (src->color_trc == AVCOL_TRC_GAMMA22)
          gamma = 2.2;
-@@ -619,13 +656,27 @@
+@@ -619,13 +661,24 @@
          gamma = 2.8;
  
      if (gamma != 0) {
@@ -215,20 +224,17 @@ about 0.8% CPU and the extra wait about 0.35%.
  
 +    // The color space below is derived from the four attachments above, and
 +    // deriving it means copying every attachment back out of the surface and
-+    // a trip through ColorSync. When none of them changed, a color space the
-+    // buffer already carries was derived from the same values: keep it.
-+    old_colorspace = vt_cv_buffer_copy_attachment(pixbuf, kCVImageBufferCGColorSpaceKey,
-+                                                  &mode);
-+    if (old_colorspace) {
-+        CFRelease(old_colorspace);
-+        if (!changed && mode == kCVAttachmentMode_ShouldPropagate)
-+            return 0;
-+    }
++    // a trip through ColorSync. Even reading the one already attached is a
++    // kernel call and an ICC profile to parse on iOS. When none of the four
++    // changed, the buffer carries them as its decoder tagged it, along with
++    // whatever color space the decoder attached: leave that alone.
++    if (!changed)
++        return 0;
 +
  #if (TARGET_OS_OSX && __MAC_OS_X_VERSION_MAX_ALLOWED >= 100800) || \
      (TARGET_OS_IOS && __IPHONE_OS_VERSION_MAX_ALLOWED >= 100000)
      if (__builtin_available(macOS 10.8, iOS 10, *)) {
-@@ -643,12 +694,9 @@
+@@ -643,12 +696,9 @@
      // Done outside the above preprocessor code and if's so that
      // in any case a wrong kCVImageBufferCGColorSpaceKey is removed
      // if the above code is not used or fails.
@@ -269,19 +275,18 @@ about 0.8% CPU and the extra wait about 0.35%.
          status = VTDecompressionSessionWaitForAsynchronousFrames(videotoolbox->session);
  
      CFRelease(sample_buf);
-@@ -829,6 +835,30 @@
-     CFRelease(h);
- 
+@@ -831,6 +837,57 @@
      return buffer_attributes;
-+}
-+
+ }
+ 
 +/**
-+ * Describe the stream's colors in the format description the session is
-+ * created with. Without them VideoToolbox tags every decoded buffer as
-+ * BT.709, whatever the bitstream says, and av_vt_pixbuf_set_attachments()
-+ * then has to rewrite the tags and derive a new color space on every frame.
++ * Describe the stream's colors, chroma location and pixel aspect ratio in
++ * the format description the session is created with. VideoToolbox tags
++ * every decoded buffer from it: without them every buffer is tagged BT.709,
++ * whatever the bitstream says, and av_vt_pixbuf_set_attachments() then has
++ * to rewrite the tags and derive a new color space on every frame.
 + */
-+static void videotoolbox_set_color_extensions(CFMutableDictionaryRef extensions,
++static void videotoolbox_set_format_extensions(CFMutableDictionaryRef extensions,
 +                                              AVCodecContext *avctx)
 +{
 +    CFStringRef matrix = av_map_videotoolbox_color_matrix_from_av(avctx->colorspace);
@@ -295,16 +300,44 @@ about 0.8% CPU and the extra wait about 0.35%.
 +        CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_ColorPrimaries, primaries);
 +    if (trc)
 +        CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_TransferFunction, trc);
-+    if (loc)
++    if (loc) {
 +        CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_ChromaLocationTopField, loc);
- }
- 
++        CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_ChromaLocationBottomField, loc);
++    }
++
++    if (avctx->sample_aspect_ratio.num > 0 && avctx->sample_aspect_ratio.den > 0) {
++        AVRational sar = avctx->sample_aspect_ratio;
++        CFNumberRef h, v;
++        CFMutableDictionaryRef par;
++
++        av_reduce(&sar.num, &sar.den, sar.num, sar.den, 0xFFFFFFFF);
++        h = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &sar.num);
++        v = CFNumberCreate(kCFAllocatorDefault, kCFNumberIntType, &sar.den);
++        par = CFDictionaryCreateMutable(kCFAllocatorDefault, 2,
++                                        &kCFTypeDictionaryKeyCallBacks,
++                                        &kCFTypeDictionaryValueCallBacks);
++        if (h && v && par) {
++            CFDictionarySetValue(par, kCMFormatDescriptionKey_PixelAspectRatioHorizontalSpacing, h);
++            CFDictionarySetValue(par, kCMFormatDescriptionKey_PixelAspectRatioVerticalSpacing, v);
++            CFDictionarySetValue(extensions, kCMFormatDescriptionExtension_PixelAspectRatio, par);
++        }
++        if (h)
++            CFRelease(h);
++        if (v)
++            CFRelease(v);
++        if (par)
++            CFRelease(par);
++    }
++}
++
  static CFDictionaryRef videotoolbox_decoder_config_create(CMVideoCodecType codec_type,
-@@ -848,6 +878,8 @@
+                                                           AVCodecContext *avctx)
+ {
+@@ -848,6 +905,8 @@
                              kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder,
                           kCFBooleanTrue);
  
-+    videotoolbox_set_color_extensions(config_info, avctx);
++    videotoolbox_set_format_extensions(config_info, avctx);
 +
      avc_info = CFDictionaryCreateMutable(kCFAllocatorDefault,
                                           1,
