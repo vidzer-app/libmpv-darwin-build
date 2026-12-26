@@ -1,0 +1,45 @@
+diff --git a/demux/demux_lavf.c b/demux/demux_lavf.c
+index 1b9b087..b930374 100644
+--- a/demux/demux_lavf.c
++++ b/demux/demux_lavf.c
+@@ -39,6 +39,8 @@
+ #include <libavutil/replaygain.h>
+ #include <libavutil/stereo3d.h>
+ 
++#include <libplacebo/utils/libav.h>
++
+ #include "audio/chmap_avchannel.h"
+ 
+ #include "common/common.h"
+@@ -832,6 +834,13 @@ static void handle_new_stream(demuxer_t *demuxer, int i)
+             sh->codec->dv_el_present = cfg->bl_present_flag && cfg->el_present_flag;
+         }
+ 
++        // Vidzer: container color info, as demux_mkv does. Lets API users read
++        // it from track-list in the on_preloaded hook and prepare the video
++        // output (an HDR surface) before the decoder is created. Decoded frames
++        // still take priority: the decoder wrapper only fills unknown fields.
++        sh->codec->color.primaries = pl_primaries_from_av(codec->color_primaries);
++        sh->codec->color.transfer = pl_transfer_from_av(codec->color_trc);
++
+         // AVI uses decode-order indices as DTS and needs the compensation.
+         sh->codec->avi_dts = matches_avinputformat_name(priv, "avi");
+ 
+diff --git a/player/command.c b/player/command.c
+index ab2b30c..9861e0d 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -2224,6 +2224,13 @@ static int get_track_entry(int item, int action, void *arg, void *ctx)
+         {"demux-bitrate",  SUB_PROP_INT(p.bitrate), .unavailable = p.bitrate <= 0},
+         {"demux-rotation", SUB_PROP_INT(p.rotate),  .unavailable = p.rotate <= 0},
+         {"demux-par",      SUB_PROP_DOUBLE(par),    .unavailable = par <= 0},
++        // Vidzer: colorspace known before decoding (see demux_lavf.c).
++        {"demux-primaries",
++            SUB_PROP_STR(m_opt_choice_str(pl_csp_prim_names, p.color.primaries)),
++                        .unavailable = !p.color.primaries},
++        {"demux-gamma",
++            SUB_PROP_STR(m_opt_choice_str(pl_csp_trc_names, p.color.transfer)),
++                        .unavailable = !p.color.transfer},
+         {"demux-duration", SUB_PROP_PTS(p.duration), .unavailable = p.duration <= 0},
+         {"format-name", SUB_PROP_STR(p.format_name), .unavailable = !p.format_name},
+         {"replaygain-track-peak", SUB_PROP_FLOAT(rg.track_peak),
