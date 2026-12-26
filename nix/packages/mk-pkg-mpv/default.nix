@@ -237,6 +237,7 @@ pkgs.stdenvNoCC.mkDerivation {
     MACOS_VIDEO_OPTIONS=(
       `# video output features`
       -Dgl-cocoa=enabled `# gl-cocoa`
+      -Dvo-avfoundation=enabled `# Vidzer: decoded HDR frames straight to an AVSampleBufferDisplayLayer`
 
       `# hwaccel features`
       -Dvideotoolbox-gl=enabled `# Videotoolbox with OpenGL`
