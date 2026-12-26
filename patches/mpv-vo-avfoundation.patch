@@ -449,7 +449,7 @@ new file mode 100644
 index 0000000..887f005
 --- /dev/null
 +++ b/video/out/vo_avfoundation.m
-@@ -0,0 +1,2219 @@
+@@ -0,0 +1,2247 @@
 +/*
 + * This file is part of mpv.
 + *
@@ -529,6 +529,12 @@ index 0000000..887f005
 +    int sub_hdr_peak;
 +    float edr_reference;
 +    int dovi_rpu;
++    int hdr_peak;
++};
++
++enum {
++    PEAK_AUTO = 0,
++    PEAK_MASTERING = -1,
 +};
 +
 +enum {
@@ -549,6 +555,9 @@ index 0000000..887f005
 +        {"avfoundation-dovi-rpu", OPT_CHOICE(dovi_rpu,
 +            {"no", RPU_NONE}, {"raw", RPU_RAW}, {"nal", RPU_NAL},
 +            {"unescaped", RPU_UNESCAPED})},
++        {"avfoundation-hdr-peak", OPT_CHOICE(hdr_peak,
++            {"auto", PEAK_AUTO}, {"mastering", PEAK_MASTERING}),
++            M_RANGE(100, 10000)},
 +        {0}
 +    },
 +    .size = sizeof(struct vo_avfoundation_opts),
@@ -732,6 +741,9 @@ index 0000000..887f005
 +                context:geometry_context];
 +    [_layer addObserver:self forKeyPath:@"videoGravity" options:0
 +                context:geometry_context];
++    // The window can move to a screen with another scale.
++    [_layer addObserver:self forKeyPath:@"contentsScale" options:0
++                context:geometry_context];
 +    _observing = true;
 +
 +    _tokens = [[NSMutableArray alloc] init];
@@ -770,6 +782,8 @@ index 0000000..887f005
 +        [_layer removeObserver:self forKeyPath:@"bounds"
 +                       context:geometry_context];
 +        [_layer removeObserver:self forKeyPath:@"videoGravity"
++                       context:geometry_context];
++        [_layer removeObserver:self forKeyPath:@"contentsScale"
 +                       context:geometry_context];
 +        _observing = false;
 +    }
@@ -1275,9 +1289,22 @@ index 0000000..887f005
 +    return v <= 0 ? 0 : v >= 65535 ? 65535 : (unsigned)lrint(v);
 +}
 +
++// The peak the system tone maps from. It only looks at the mastering display
++// and ignores MaxCLL, so a film graded on a 4000 nits display comes out about
++// a quarter darker than it has to when nothing in it is brighter than 1000.
++// Without any metadata the system assumes 1000 nits; auto does not go below.
++static float signalled_peak(const struct pl_hdr_metadata *hdr, int option)
++{
++    if (option > 0)
++        return option;
++    if (option == PEAK_AUTO && hdr->max_cll > 0 && hdr->max_cll < hdr->max_luma)
++        return MPMAX(hdr->max_cll, MPMIN(hdr->max_luma, 1000));
++    return hdr->max_luma;
++}
++
 +// Mastering display colour volume as the HEVC SEI message lays it out:
 +// green, blue, red, white point, then the luminance range.
-+static CFDataRef make_mdcv(const struct pl_hdr_metadata *hdr)
++static CFDataRef make_mdcv(const struct pl_hdr_metadata *hdr, int peak_option)
 +{
 +    const struct pl_raw_primaries *pr = &hdr->prim;
 +    if (!(hdr->max_luma > 0) || !(pr->red.x > 0) || !(pr->green.x > 0) ||
@@ -1289,7 +1316,7 @@ index 0000000..887f005
 +        put_be16(d + n * 4 + 0, clamp_u16(order[n]->x / 0.00002));
 +        put_be16(d + n * 4 + 2, clamp_u16(order[n]->y / 0.00002));
 +    }
-+    put_be32(d + 16, (uint32_t)lrint(MPCLAMP(hdr->max_luma, 0, 400000) * 10000));
++    put_be32(d + 16, (uint32_t)lrint(MPCLAMP(signalled_peak(hdr, peak_option), 0, 400000) * 10000));
 +    put_be32(d + 20, (uint32_t)lrint(MPCLAMP(hdr->min_luma, 0, 400000) * 10000));
 +    return CFDataCreate(kCFAllocatorDefault, d, sizeof(d));
 +}
@@ -1391,7 +1418,8 @@ index 0000000..887f005
 +    // HDR10 static metadata. The decoder does not attach it; keep whatever
 +    // is there when mpv has none.
 +    if (trc == PL_COLOR_TRC_PQ && !is_dovi) {
-+        CFDataRef mdcv = make_mdcv(&mpi->params.color.hdr);
++        struct priv *p = vo->priv;
++        CFDataRef mdcv = make_mdcv(&mpi->params.color.hdr, p->opts->hdr_peak);
 +        if (mdcv) {
 +            set_attachment(buf, kCVImageBufferMasteringDisplayColorVolumeKey, mdcv);
 +            CFRelease(mdcv);
