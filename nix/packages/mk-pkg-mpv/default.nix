@@ -56,6 +56,7 @@ let
     patch -p1 <${../../../patches/mpv-gpu-next-bgra-overlay-fallback.patch}
     patch -p1 <${../../../patches/mpv-vo-avfoundation.patch}
     patch -p1 <${../../../patches/mpv-track-demux-color.patch}
+    patch -p1 <${../../../patches/mpv-hwdec-skip-h264-leading-pictures.patch}
     if [ "${variant}" == "${variants.audio}" ]; then
       patch -p1 <${../../../patches/mpv-remove-libass.patch}
     fi

@@ -1,0 +1,108 @@
+Vidzer: keep hardware decoding after seeking in open GOP H.264
+
+After a seek to a keyframe that is an I frame with a recovery point instead of
+an IDR frame, the pictures that follow it in the bitstream but are shown before
+it reference pictures from before the keyframe. VideoToolbox fails on them with
+kVTVideoDecoderBadDataErr (-12909), and keeps failing until the next keyframe,
+even if the session is not recreated in between. After 3 failures in a row mpv
+goes from videotoolbox to videotoolbox-copy, after 3 more to software decoding,
+and stays there for the rest of the file.
+
+ffmpeg-revert-h264-flush-get-format.patch makes this more frequent: with a
+session that survives the seek, VideoToolbox decodes those pictures against
+stale references (corrupted output) instead of failing.
+
+Drop these pictures: they can't be shown correctly, and on an exact seek they
+are before the target anyway.
+
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -68,6 +68,11 @@
+ #define HWDEC_DELAY_QUEUE_COUNT 4
+ #define HWDEC_WAIT_KEYFRAME_COUNT 96
+ 
++// Vidzer: for how many packets after the first keyframe to look for leading
++// pictures (see skip_leading_picture()). H.264 can reorder at most 16 frames,
++// and each may be split into two field packets.
++#define HWDEC_LEADING_PICTURE_COUNT 32
++
+ // Fallback number of extra surfaces for fixed-size hw frame pools, if the
+ // actual requirement cannot be determined.
+ #define HWDEC_EXTRA_FRAMES 6
+@@ -218,6 +223,8 @@
+     bool hwdec_notified;
+     bool force_eof;
+     int wait_for_keyframe; // max number of frames to wait for keyframe after reset
++    double leading_keyframe_pts; // drop packets shown before this keyframe...
++    int leading_packets_left;    // ...for this many more packets
+ 
+     bool intra_only;
+     int framedrop_flags;
+@@ -722,6 +729,7 @@
+     // valid and to avoid decoding errors that could cause hwdec to fail and
+     // fall back immediately after a reinit.
+     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
++    ctx->leading_packets_left = 0;
+ }
+ 
+ static void init_avctx(struct mp_filter *vd)
+@@ -912,6 +920,7 @@
+     // Wait for the first keyframe after reset to ensure the decoder state is
+     // valid. Seeking should already jump to a keyframe, so this is safe.
+     ctx->wait_for_keyframe = ctx->use_hwdec ? HWDEC_WAIT_KEYFRAME_COUNT : 0;
++    ctx->leading_packets_left = 0;
+ }
+ 
+ static void flush_all(struct mp_filter *vd)
+@@ -1220,6 +1229,35 @@
+     }
+ }
+ 
++// Vidzer: H.264 keyframes are often not IDR frames but I frames with a recovery
++// point (open GOP, usual on Blu-ray). Pictures that follow such a keyframe in
++// the bitstream but are shown before it may reference pictures from before the
++// keyframe, which are gone after a seek. VideoToolbox not only fails on those,
++// it then fails on every picture up to the next keyframe, which is more than
++// enough to trigger the software fallback, for the rest of the file. They can't
++// be shown correctly anyway, so don't decode them. (For HEVC, libavcodec skips
++// the equivalent RASL pictures itself.)
++static bool skip_leading_picture(struct mp_filter *vd, struct demux_packet *pkt)
++{
++    vd_ffmpeg_ctx *ctx = vd->priv;
++
++    if (ctx->leading_packets_left <= 0)
++        return false;
++
++    ctx->leading_packets_left--;
++    if (pkt->pts == MP_NOPTS_VALUE || pkt->pts >= ctx->leading_keyframe_pts)
++        return false;
++
++    // Software decoding copes, and an earlier keyframe means the timestamps
++    // were reset.
++    if (!ctx->use_hwdec || pkt->keyframe) {
++        ctx->leading_packets_left = 0;
++        return false;
++    }
++
++    return true;
++}
++
+ static int send_packet(struct mp_filter *vd, struct demux_packet *pkt)
+ {
+     vd_ffmpeg_ctx *ctx = vd->priv;
+@@ -1243,6 +1281,15 @@
+             return 0;
+         }
+         ctx->wait_for_keyframe = 0;
++        if (pkt->keyframe && avctx->codec_id == AV_CODEC_ID_H264 &&
++            pkt->pts != MP_NOPTS_VALUE)
++        {
++            ctx->leading_keyframe_pts = pkt->pts;
++            ctx->leading_packets_left = HWDEC_LEADING_PICTURE_COUNT;
++        }
++    } else if (pkt && skip_leading_picture(vd, pkt)) {
++        MP_DBG(vd, "Dropping leading picture after keyframe.\n");
++        return 0;
+     }
+ 
+     if (avctx->skip_frame == AVDISCARD_ALL)
