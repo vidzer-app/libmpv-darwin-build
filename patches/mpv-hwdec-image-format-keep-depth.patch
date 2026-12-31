@@ -1,0 +1,65 @@
+Vidzer: don't let hwdec-image-format raise the bit depth
+
+The iOS app asks for p010 with vo=avfoundation, because the FFmpeg patch for the
+GLES path makes VideoToolbox output 8 bits by default there, even for 10 bit
+streams. The option applies to every stream though, so 8 bit video was converted
+to 10 bits frame by frame. On a Mac, 4K HEVC decodes at about 300 fps that way
+and at about 490 fps without; on an A16 iPad 4K 24 fps video could not keep up
+at 4x speed.
+
+(Measuring that on a Mac: FFmpeg asks for OpenGL compatible surfaces on macOS,
+kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey, and 8 bit output is just
+as slow as the conversion with it. Leave it out, or both look the same.)
+
+The depth isn't known before the decoder has read the stream (Matroska and MP4
+don't tell mpv), so the host can't reliably pick the format per file. Treat the
+option as an upper limit here: an 8 bit stream keeps the 8 bit format.
+
+--- a/video/decode/vd_lavc.c
++++ b/video/decode/vd_lavc.c
+@@ -982,6 +982,26 @@
+     if (!ctx->hwdec.copying && ctx->vo)
+         extra = MPMAX(extra, vo_get_num_frame_refs(ctx->vo) + HWDEC_EXTRA_INFLIGHT_FRAMES);
+     return extra + hint;
++}
++
++// Vidzer: whether using the requested format instead of the one libavcodec
++// picked would only store the same samples with more bits. VideoToolbox then
++// converts every frame, which costs about 40% of the decoding speed. Streams
++// with another chroma layout still get what was requested, as the VO may not
++// take anything else.
++static bool only_raises_depth(enum AVPixelFormat source, enum AVPixelFormat picked,
++                              enum AVPixelFormat requested)
++{
++    const AVPixFmtDescriptor *src = av_pix_fmt_desc_get(source);
++    const AVPixFmtDescriptor *pick = av_pix_fmt_desc_get(picked);
++    const AVPixFmtDescriptor *req = av_pix_fmt_desc_get(requested);
++
++    return src && pick && req &&
++           req->comp[0].depth > src->comp[0].depth &&
++           pick->comp[0].depth == src->comp[0].depth &&
++           pick->nb_components == req->nb_components &&
++           pick->log2_chroma_w == req->log2_chroma_w &&
++           pick->log2_chroma_h == req->log2_chroma_h;
+ }
+ 
+ static int init_generic_hwaccel(struct AVCodecContext *avctx, enum AVPixelFormat hw_fmt)
+@@ -1007,8 +1027,16 @@
+ 
+     AVHWFramesContext *new_fctx = (void *)new_frames_ctx->data;
+ 
+-    if (ctx->hwdec_opts->hwdec_image_format)
+-        new_fctx->sw_format = imgfmt2pixfmt(ctx->hwdec_opts->hwdec_image_format);
++    if (ctx->hwdec_opts->hwdec_image_format) {
++        enum AVPixelFormat req = imgfmt2pixfmt(ctx->hwdec_opts->hwdec_image_format);
++        if (only_raises_depth(avctx->sw_pix_fmt, new_fctx->sw_format, req)) {
++            MP_VERBOSE(ctx, "Keeping %s for this stream instead of %s.\n",
++                       av_get_pix_fmt_name(new_fctx->sw_format),
++                       av_get_pix_fmt_name(req));
++        } else {
++            new_fctx->sw_format = req;
++        }
++    }
+ 
+     // 1 surface is already included by libavcodec. The field is 0 if the
+     // hwaccel supports dynamic surface allocation.

@@ -5,10 +5,13 @@
 //   MP4 as well as Matroska (the host picks the video output there);
 // - HDR frames reach the layer through VideoToolbox, the renderer stays
 //   healthy and seeking back works;
+// - with hwdec-image-format=p010, as the iOS app sets it, 10 bit streams are
+//   decoded to p010 and 8 bit ones stay nv12;
 // - text is drawn again when contentsScale changes while paused (the window
 //   moved to a screen with another scale), and its layer is gone after quit.
 //
-// Usage: libmpv_avfoundation_check <HEVC file> <expected colour, "pq bt.2020">
+// Usage: libmpv_avfoundation_check <file> <expected colour, "pq bt.2020">
+//                                  <expected decoder output, "p010">
 #import <AVFoundation/AVFoundation.h>
 #import <Mpv/client.h>
 #import <QuartzCore/QuartzCore.h>
@@ -76,13 +79,15 @@ static size_t wait_width(CALayer *layer, size_t other_than) {
   return w;
 }
 
-static void run(const char *file, NSString *expected, AVSampleBufferDisplayLayer *layer) {
+static void run(const char *file, NSString *expected, NSString *format,
+                AVSampleBufferDisplayLayer *layer) {
   NSUInteger own = sublayers(layer);
   mpv_handle *mpv = mpv_create();
   int64_t wid = (intptr_t)(__bridge void *)layer;
   mpv_set_option(mpv, "wid", MPV_FORMAT_INT64, &wid);
   mpv_set_option_string(mpv, "vo", "avfoundation");
   mpv_set_option_string(mpv, "hwdec", "videotoolbox");
+  mpv_set_option_string(mpv, "hwdec-image-format", "p010");
   mpv_set_option_string(mpv, "ao", "null");
   mpv_set_option_string(mpv, "keep-open", "yes");
   check(mpv_initialize(mpv) >= 0, @"mpv_initialize");
@@ -98,6 +103,8 @@ static void run(const char *file, NSString *expected, AVSampleBufferDisplayLayer
         [NSString stringWithFormat:@"container colour before decoding: %@", gamma]);
   check([prop(mpv, "current-vo") isEqual:@"avfoundation"], @"current-vo is avfoundation");
   check([prop(mpv, "hwdec-current") isEqual:@"videotoolbox"], @"decoded by VideoToolbox");
+  NSString *output = prop(mpv, "video-params/hw-pixelformat");
+  check([output isEqual:format], [NSString stringWithFormat:@"decoder output: %@", output]);
 
   [NSThread sleepForTimeInterval:1];
   double before = prop(mpv, "time-pos").doubleValue;
@@ -126,7 +133,7 @@ static void run(const char *file, NSString *expected, AVSampleBufferDisplayLayer
 
 int main(int argc, char **argv) {
   setvbuf(stdout, NULL, _IONBF, 0);
-  if (argc != 3)
+  if (argc != 4)
     return 2;
   @autoreleasepool {
     AVSampleBufferDisplayLayer *layer = [AVSampleBufferDisplayLayer layer];
@@ -134,7 +141,7 @@ int main(int argc, char **argv) {
     layer.contentsScale = 2;
     dispatch_async(dispatch_get_global_queue(0, 0), ^{
       @autoreleasepool {
-        run(argv[1], @(argv[2]), layer);
+        run(argv[1], @(argv[2]), @(argv[3]), layer);
       }
       exit(failures ? 1 : 0);
     });
